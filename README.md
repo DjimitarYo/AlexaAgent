@@ -1,0 +1,105 @@
+# Alexa → Claude agent (self-hosted)
+
+"Alexa, ask home agent to turn off the living room lights"
+→ Alexa transcribes the speech → your server → Claude decides → calls your webhook → speaks + shows the answer on the Echo Show.
+
+## 1. Host the server
+```
+cp .env.example .env        # fill ANTHROPIC_API_KEY
+docker compose up -d --build
+```
+Alexa only calls HTTPS endpoints with a trusted certificate. The easiest route is a Cloudflare Tunnel (free):
+Cloudflare Zero Trust → Networks → Tunnels → Create → copy the token into `CLOUDFLARE_TUNNEL_TOKEN`
+→ Public hostname `alexa.yourdomain.com` → service `http://agent:3000`.
+Check `https://alexa.yourdomain.com/health` returns `ok`.
+(Alternatives: Caddy/nginx with Let's Encrypt, or ngrok for quick tests.)
+
+## 2. Create the skill
+1. developer.amazon.com/alexa/console/ask → Create Skill → name "Home Agent", type Custom, hosting "Provision your own", template "Start from scratch".
+2. Use the same language/locale as your Echo (e.g. English (UK) or English (US)). A skill only works on devices set to one of its locales.
+3. Interaction Model → JSON Editor → paste `interaction-model.json` → Save → Build.
+4. Interfaces → enable "Alexa Presentation Language" (shows answers on the screen) → Save → Build again.
+5. Endpoint → HTTPS → `https://alexa.yourdomain.com/alexa` → certificate option "My development endpoint has a certificate from a trusted certificate authority".
+6. Copy the Skill ID into `.env` as `ALEXA_SKILL_ID`, then `docker compose up -d`.
+
+## 3. Test
+- Console → Test tab → enable "Development" → type "open home agent".
+- On the Echo Show (same Amazon account): "Alexa, open home agent", then talk normally.
+- Optional lock-down: copy your `userId` from the logs into `ALLOWED_USER_IDS`.
+
+You never need to publish the skill. Development mode works on every device on your account.
+
+## 4. Add your own automations
+Edit `automations.json` and add a name, description and webhook URL. The description is what Claude reads to decide when to use it.
+`"confirm": true` makes the agent ask before running it. Restart: `docker compose restart agent`.
+Any webhook works: Home Assistant, n8n, Power Automate / Logic Apps, your own .NET API.
+
+## Limits
+- Alexa waits about 8 s. Long agent runs keep going in the background: say "what is the result" to collect them.
+- Alexa's own speech recognition produces the text. The catch-all slot passes it through as-is.
+- Session memory lasts only while the conversation is open (last 10 turns).
+
+## Option B: Azure Functions (Flex Consumption, Node 22)
+The same skill code runs through `src/functions/alexa.js`. Signature and timestamp checks stay on.
+```
+az login
+az group create -n rg-alexa-agent -l westeurope
+az storage account create -n <uniquestorage> -g rg-alexa-agent -l westeurope --sku Standard_LRS
+az functionapp create -n <app-name> -g rg-alexa-agent -s <uniquestorage> \
+  --flexconsumption-location westeurope --runtime node --runtime-version 22 --instance-memory 2048
+az functionapp scale config always-ready set -n <app-name> -g rg-alexa-agent --settings http=1   # avoids cold starts
+az functionapp config appsettings set -n <app-name> -g rg-alexa-agent --settings \
+  ANTHROPIC_API_KEY=... ALEXA_SKILL_ID=amzn1.ask.skill... ALLOWED_USER_IDS= CLAUDE_MODEL=claude-sonnet-5-5 TZ_NAME=Europe/Sofia
+func azure functionapp publish <app-name>
+```
+Alexa endpoint: `https://<app-name>.azurewebsites.net/api/alexa`, certificate option
+"My development endpoint is a sub-domain of a domain that has a wildcard certificate from a certificate authority".
+Better secret handling: put the API key in Key Vault and reference it from the app setting
+(`@Microsoft.KeyVault(SecretUri=...)`) with the app's managed identity.
+Note: in Azure the webhooks in automations.json must be reachable from the internet (Power Automate, a public API,
+or Home Assistant via Nabu Casa / a tunnel). `homeassistant.local` won't resolve there.
+
+## Option C: AWS Lambda (SAM, one command)
+Alexa invokes the function directly, so you don't need a public URL, a certificate or signature-checking code.
+Slow answers run in a second async invocation and are stored in DynamoDB (items expire after 1 h).
+Prereqs: AWS account, AWS CLI (`aws configure`), SAM CLI, Node 22.
+1. Create the skill in the Alexa console first (steps 2.1-2.4 above) and copy its Skill ID.
+2. Deploy (Ireland, closest Alexa EU region):
+   ```
+   sam build
+   sam deploy --guided --region eu-west-1
+   ```
+   Answer the prompts: stack name `home-agent`, AlexaSkillId, AnthropicApiKey, leave AllowedUserIds empty for now.
+3. Copy the `FunctionArn` output. In the Alexa console go to Endpoint, choose AWS Lambda ARN, paste it as Default Region, then Save.
+4. Test ("open home agent"). Find your userId in CloudWatch Logs (`sam logs -n AgentFunction --tail`),
+   then run `sam deploy` again with AllowedUserIds set to it.
+Update later: edit code or automations.json, then `sam build && sam deploy`.
+
+
+## v2: what's new
+- Speech vs screen: the agent answers with <speech> (conversational, short) and <display> (title, bullets, numbered steps).
+  The Echo Show renders the display as a scrollable card. Recipes: gist spoken, full ingredients/steps on screen.
+- Built-in shopping list (DynamoDB): "add chia seeds to my shopping list", "what's on my list", "remove milk".
+  (Alexa's own shopping list can't be used: Amazon closed the List API to skills in July 2024.)
+- Long-term memory: "remember that I'm vegetarian" / "what do you remember about me" / "forget ...".
+- Conversation continues across sessions for 6 hours (history stored per user).
+- Web search (Claude's built-in tool, max 3 searches per answer, localised to Bulgaria).
+- The agent only offers actions it has tools for.
+Update an existing deployment: upload the new zip to CloudShell, then
+  unzip -o alexa-agent.zip && cd alexa-agent && sam build && sam deploy
+(-o overwrites the code but keeps samconfig.toml, so your Skill ID, key and userId are reused.)
+Re-paste interaction-model.json in the Alexa console and click Build (new sample phrases help recognition).
+
+## Step-by-step mode (recipes, how-tos)
+Ask "walk me through ... step by step". The steps are saved (12 h), and each step stays on screen with the mic closed.
+- Within ~30 s of a step: "Alexa, next" / "Alexa, repeat" / "Alexa, previous"
+- Any time later: "Alexa, ask home agent for the next step" (also "... repeat the step", "... previous step")
+Next/previous/repeat are answered from the saved steps, without calling Claude, so they come back immediately.
+Re-paste interaction-model.json and Build: it adds AMAZON.NextIntent / PreviousIntent / RepeatIntent.
+
+## Workflow (GitHub -> CloudShell)
+Code lives in GitHub (main). Deploy from CloudShell:
+  git clone https://github.com/DjimitarYo/AlexaAgent.git alexa-agent   (first time; later: cd alexa-agent && git pull)
+  sam build && sam deploy
+samconfig.toml is NOT in git (it holds account-specific settings: skill ID, allowed user, model). It lives only in CloudShell.
+To change a parameter permanently: sam deploy --guided  (answer Y to "Save arguments to configuration file").

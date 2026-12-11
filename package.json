@@ -1,0 +1,25 @@
+{
+  "name": "alexa-agent",
+  "version": "1.0.0",
+  "description": "",
+  "main": "src/functions/*.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "@azure/functions": "^4.17.1",
+    "ask-sdk-core": "^2.14.0",
+    "ask-sdk-express-adapter": "^2.14.0",
+    "ask-sdk-model": "^1.86.0",
+    "express": "^5.3.0"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1189.0",
+    "@aws-sdk/client-lambda": "^3.1189.0",
+    "@aws-sdk/lib-dynamodb": "^3.1189.0"
+  }
+}

@@ -1,0 +1,246 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "home agent",
+      "intents": [
+        {
+          "name": "ChatIntent",
+          "slots": [
+            {
+              "name": "query",
+              "type": "CatchAll"
+            }
+          ],
+          "samples": [
+            "{query}"
+          ]
+        },
+        {
+          "name": "ResultIntent",
+          "slots": [],
+          "samples": [
+            "what is the result",
+            "what's the result",
+            "are you done",
+            "give me the result",
+            "is it ready"
+          ]
+        },
+        {
+          "name": "AMAZON.HelpIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.StopIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.CancelIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.NavigateHomeIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.FallbackIntent",
+          "samples": []
+        },
+        {
+          "name": "AMAZON.NextIntent",
+          "samples": [
+            "next step",
+            "go to the next step",
+            "what is the next step",
+            "give me the next step",
+            "for the next step",
+            "i am ready",
+            "i'm ready",
+            "continue",
+            "go on"
+          ]
+        },
+        {
+          "name": "AMAZON.PreviousIntent",
+          "samples": [
+            "previous step",
+            "go back a step",
+            "go to the previous step",
+            "the step before"
+          ]
+        },
+        {
+          "name": "AMAZON.RepeatIntent",
+          "samples": [
+            "repeat the step",
+            "repeat that step",
+            "say the step again",
+            "what was the step"
+          ]
+        }
+      ],
+      "types": [
+        {
+          "name": "CatchAll",
+          "values": [
+            {
+              "name": {
+                "value": "turn off the living room lights"
+              }
+            },
+            {
+              "name": {
+                "value": "good night"
+              }
+            },
+            {
+              "name": {
+                "value": "what is on my calendar today"
+              }
+            },
+            {
+              "name": {
+                "value": "add milk to the shopping list"
+              }
+            },
+            {
+              "name": {
+                "value": "run the morning briefing"
+              }
+            },
+            {
+              "name": {
+                "value": "what time is it"
+              }
+            },
+            {
+              "name": {
+                "value": "how many open tickets do I have"
+              }
+            },
+            {
+              "name": {
+                "value": "explain how a heat pump works in two sentences"
+              }
+            },
+            {
+              "name": {
+                "value": "yes do it"
+              }
+            },
+            {
+              "name": {
+                "value": "no cancel that"
+              }
+            },
+            {
+              "name": {
+                "value": "set the heating to twenty one degrees"
+              }
+            },
+            {
+              "name": {
+                "value": "summarize my morning"
+              }
+            },
+            {
+              "name": {
+                "value": "what should I cook tonight with chicken and rice"
+              }
+            },
+            {
+              "name": {
+                "value": "remind me what the weather looks like for the weekend"
+              }
+            },
+            {
+              "name": {
+                "value": "lights"
+              }
+            },
+            {
+              "name": {
+                "value": "tell me a short joke"
+              }
+            },
+            {
+              "name": {
+                "value": "give me a chia seed pudding recipe"
+              }
+            },
+            {
+              "name": {
+                "value": "add chia seeds to my shopping list"
+              }
+            },
+            {
+              "name": {
+                "value": "yes please add them"
+              }
+            },
+            {
+              "name": {
+                "value": "what is on my shopping list"
+              }
+            },
+            {
+              "name": {
+                "value": "remove milk from the shopping list"
+              }
+            },
+            {
+              "name": {
+                "value": "remember that I am vegetarian"
+              }
+            },
+            {
+              "name": {
+                "value": "what do you remember about me"
+              }
+            },
+            {
+              "name": {
+                "value": "what is the news today"
+              }
+            },
+            {
+              "name": {
+                "value": "what is the weather tomorrow in sofia"
+              }
+            },
+            {
+              "name": {
+                "value": "sure"
+              }
+            },
+            {
+              "name": {
+                "value": "no thanks"
+              }
+            },
+            {
+              "name": {
+                "value": "that's all thank you"
+              }
+            },
+            {
+              "name": {
+                "value": "tell me more"
+              }
+            },
+            {
+              "name": {
+                "value": "read me the steps again"
+              }
+            },
+            {
+              "name": {
+                "value": "compare these two options"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

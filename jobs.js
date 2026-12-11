@@ -1,0 +1,96 @@
+// jobs.js — where agent runs live while Alexa waits.
+// Memory store: Docker / Azure (process keeps running after the response).
+// Lambda store: every run is an async worker invocation, result in DynamoDB (Lambda freezes after returning).
+const { runAgent } = require('./agent');
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const newId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+// ---------- in-memory ----------
+function memoryStore() {
+  const jobs = new Map(); // userId -> job
+  return {
+    async start(userId, question) {
+      const job = { jobId: newId(), question, done: false, answer: null };
+      job.promise = runAgent(userId, question)
+        .then((a) => { job.answer = a; })
+        .catch((e) => { console.error(e); job.answer = { speech: 'Something went wrong talking to the agent.' }; })
+        .finally(() => { job.done = true; });
+      jobs.set(userId, job);
+      return job.jobId;
+    },
+    async wait(userId, jobId, ms) {
+      const job = jobs.get(userId);
+      if (!job || job.jobId !== jobId) return null;
+      await Promise.race([job.promise, sleep(ms)]);
+      return job.done ? job.answer : null;
+    },
+    async get(userId) {
+      const j = jobs.get(userId);
+      return j ? { done: j.done, answer: j.answer, question: j.question } : null;
+    },
+    async clear(userId) { jobs.delete(userId); },
+  };
+}
+
+// ---------- Lambda + DynamoDB ----------
+function lambdaStore() {
+  const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
+  const { DynamoDBDocumentClient, PutCommand, GetCommand, UpdateCommand, DeleteCommand } = require('@aws-sdk/lib-dynamodb');
+  const { LambdaClient, InvokeCommand } = require('@aws-sdk/client-lambda');
+  const db = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+  const lambda = new LambdaClient({});
+  const TABLE = process.env.JOBS_TABLE;
+  const ttl = () => Math.floor(Date.now() / 1000) + 3600; // items expire after 1 h
+
+  return {
+    async start(userId, question) {
+      const jobId = newId();
+      await db.send(new PutCommand({
+        TableName: TABLE,
+        Item: { userId, jobId, question, status: 'running', ttl: ttl() },
+      }));
+      // Fire-and-forget: a second invocation of this same function runs the agent with its own (long) timeout.
+      await lambda.send(new InvokeCommand({
+        FunctionName: process.env.AWS_LAMBDA_FUNCTION_NAME,
+        InvocationType: 'Event',
+        Payload: Buffer.from(JSON.stringify({ agentJob: { userId, jobId, question } })),
+      }));
+      return jobId;
+    },
+    async wait(userId, jobId, ms) {
+      const until = Date.now() + ms;
+      while (Date.now() < until) {
+        const { Item } = await db.send(new GetCommand({ TableName: TABLE, Key: { userId } }));
+        if (Item && Item.jobId === jobId && Item.status === 'done') return Item.answer;
+        await sleep(350);
+      }
+      return null;
+    },
+    async get(userId) {
+      const { Item } = await db.send(new GetCommand({ TableName: TABLE, Key: { userId } }));
+      return Item ? { done: Item.status === 'done', answer: Item.answer, question: Item.question } : null;
+    },
+    async clear(userId) {
+      await db.send(new DeleteCommand({ TableName: TABLE, Key: { userId } }));
+    },
+    // called by the worker invocation
+    async runWorker({ userId, jobId, question }) {
+      let answer;
+      try { answer = await runAgent(userId, question); } catch (e) {
+        console.error(e); answer = { speech: 'Something went wrong talking to the agent.' };
+      }
+      await db.send(new UpdateCommand({
+        TableName: TABLE,
+        Key: { userId },
+        ConditionExpression: 'jobId = :j', // don't overwrite a newer job
+        UpdateExpression: 'SET #s = :d, answer = :a, #t = :t',
+        ExpressionAttributeNames: { '#s': 'status', '#t': 'ttl' },
+        ExpressionAttributeValues: { ':j': jobId, ':d': 'done', ':a': answer, ':t': ttl() },
+      })).catch((e) => { if (e.name !== 'ConditionalCheckFailedException') throw e; });
+    },
+  };
+}
+
+const store = process.env.AWS_LAMBDA_FUNCTION_NAME && process.env.JOBS_TABLE ? lambdaStore() : memoryStore();
+module.exports = { store };

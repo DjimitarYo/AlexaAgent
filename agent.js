@@ -1,0 +1,240 @@
+// agent.js — Claude agent: conversational voice + structured screen output, tools, memory, shopping list.
+const fs = require('fs');
+const path = require('path');
+const Anthropic = require('@anthropic-ai/sdk');
+const { data } = require('./data');
+
+const client = new Anthropic(); // reads ANTHROPIC_API_KEY
+const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
+const TZ = process.env.TZ_NAME || 'Europe/Sofia';
+const MAX_ROUNDS = 8;
+const HISTORY_TURNS = 20;              // messages kept (10 exchanges)
+const HISTORY_FRESH_MS = 6 * 3600e3;   // after 6 h of silence the conversation starts fresh (memory facts stay)
+
+let automations = {};
+try { automations = JSON.parse(fs.readFileSync(path.join(__dirname, 'automations.json'), 'utf8')); } catch { /* none */ }
+
+// ---------------- tools ----------------
+const tools = [
+  {
+    type: 'web_search_20250305',
+    name: 'web_search',
+    max_uses: 3,
+    allowed_callers: ['direct'],
+    user_location: { type: 'approximate', country: process.env.SEARCH_COUNTRY || 'BG', timezone: TZ },
+  },
+  {
+    name: 'shopping_list',
+    description: 'The user\'s shopping list (the only shopping list you have). add/remove take items; list shows it; clear empties it (confirm with the user first).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['add', 'remove', 'list', 'clear'] },
+        items: { type: 'array', items: { type: 'string' }, description: 'Item names, e.g. ["chia seeds", "almond milk"]' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'memory',
+    description: 'Long-term memory about the user across conversations. remember: store a durable fact or preference the user tells you (e.g. "is vegetarian", "partner is called Vicky"). forget: remove facts containing the text. list: show all.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['remember', 'forget', 'list'] },
+        fact: { type: 'string' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'start_walkthrough',
+    description: 'Start a step-by-step walkthrough (recipe, how-to, exercise). Saves the steps so the user can say "next", "previous" or "repeat" at their own pace, even minutes later. Call it whenever the user wants to be guided step by step.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'e.g. "Chia seed pudding"' },
+        steps: { type: 'array', items: { type: 'string' }, description: 'One action per step, spoken-friendly, 1-2 sentences each.' },
+      },
+      required: ['title', 'steps'],
+    },
+  },
+  {
+    name: 'get_current_time',
+    description: 'Current date and time.',
+    input_schema: { type: 'object', properties: {} },
+  },
+];
+if (Object.keys(automations).length) {
+  tools.push({
+    name: 'run_automation',
+    description: 'Trigger one of the configured automations (webhooks). Returns HTTP status and body.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', enum: Object.keys(automations) },
+        params: { type: 'object', description: 'Optional JSON payload for the webhook.' },
+      },
+      required: ['name'],
+    },
+  });
+}
+
+const norm = (s) => s.trim().toLowerCase();
+
+async function runTool(userId, name, input) {
+  switch (name) {
+    case 'get_current_time':
+      return new Date().toLocaleString('en-GB', { timeZone: TZ, dateStyle: 'full', timeStyle: 'short' });
+
+    case 'start_walkthrough': {
+      const steps = (input.steps || []).map((x) => String(x).trim()).filter(Boolean);
+      if (!steps.length) return 'No steps given.';
+      await data.put(userId, 'walkthrough', { title: input.title || 'Steps', steps, i: 0, at: Date.now() });
+      return `Saved ${steps.length} steps. In your speech: one short intro sentence, then read step 1 exactly, then tell the user to say "Alexa, next" when ready. Do NOT ask another question. The screen will show the step automatically.`;
+    }
+
+    case 'shopping_list': {
+      let list = (await data.get(userId, 'shopping')) || [];
+      const items = (input.items || []).map((s) => s.trim()).filter(Boolean);
+      if (input.action === 'add') {
+        for (const it of items) if (!list.some((x) => norm(x) === norm(it))) list.push(it);
+      } else if (input.action === 'remove') {
+        list = list.filter((x) => !items.some((it) => norm(x).includes(norm(it))));
+      } else if (input.action === 'clear') {
+        list = [];
+      }
+      if (input.action !== 'list') await data.put(userId, 'shopping', list);
+      return list.length ? `Shopping list now (${list.length}): ${list.join(', ')}` : 'Shopping list is empty.';
+    }
+
+    case 'memory': {
+      let facts = (await data.get(userId, 'memory')) || [];
+      if (input.action === 'remember' && input.fact) {
+        if (!facts.some((f) => norm(f) === norm(input.fact))) facts.push(input.fact.trim());
+        facts = facts.slice(-50);
+        await data.put(userId, 'memory', facts);
+        return `Remembered. ${facts.length} facts stored.`;
+      }
+      if (input.action === 'forget' && input.fact) {
+        const before = facts.length;
+        facts = facts.filter((f) => !norm(f).includes(norm(input.fact)));
+        await data.put(userId, 'memory', facts);
+        return `Forgot ${before - facts.length} fact(s).`;
+      }
+      return facts.length ? facts.map((f) => `- ${f}`).join('\n') : 'Nothing remembered yet.';
+    }
+
+    case 'run_automation': {
+      const a = automations[input.name];
+      if (!a) return `Unknown automation: ${input.name}`;
+      const method = a.method || 'POST';
+      const res = await fetch(a.url, {
+        method,
+        headers: { 'Content-Type': 'application/json', ...(a.headers || {}) },
+        body: method === 'GET' ? undefined : JSON.stringify(input.params || {}),
+        signal: AbortSignal.timeout(15000),
+      });
+      return `HTTP ${res.status}: ${(await res.text()).slice(0, 2000)}`;
+    }
+  }
+  return `Unknown tool: ${name}`;
+}
+
+// ---------------- prompt ----------------
+function systemPrompt(facts, shoppingCount) {
+  const now = new Date().toLocaleString('en-GB', { timeZone: TZ, dateStyle: 'full', timeStyle: 'short' });
+  const autoList = Object.entries(automations)
+    .map(([k, v]) => `- ${k}: ${v.description}${v.confirm ? ' (ask for confirmation first)' : ''}`).join('\n');
+
+  return `You are a friendly, sharp home assistant speaking through an Amazon Echo Show (speaker + touch screen).
+Current time: ${now} (${TZ}).
+
+HOW TO TALK
+- Sound like a person in a real conversation: warm, natural, contractions, no robotic phrasing. Vary your openings; don't start every answer the same way.
+- Speech is listened to, not read: short sentences, no lists or symbols, numbers said naturally. Usually 1 to 4 sentences. Give the gist out loud and put the details on the screen.
+- It's fine to ask a short follow-up question or offer one useful next step, but only one.
+- If the user says goodbye or is clearly done, say a short goodbye and add <end/>.
+
+WHAT YOU CAN DO (and ONLY this)
+- web_search for anything current or factual you are not sure about (news, prices, opening hours, weather, sports, recipes).
+- shopping_list: your own shopping list for the user. Use it whenever they want to add, remove or hear items.
+- memory: remember durable facts and preferences the user tells you, and use them.
+- start_walkthrough: guide the user step by step (cooking, how-tos). Use it when they say "step by step", "walk me through", "guide me". The user then says "next", "previous" or "repeat" whenever they are ready, which the device handles without you.
+- get_current_time.
+${autoList ? `- run_automation with these automations:\n${autoList}` : '- No home automations are configured yet.'}
+Never offer or promise an action you have no tool for. If asked for something you can't do, say so briefly and suggest what you can do instead.
+Never say you did something unless the tool call succeeded.
+
+OUTPUT FORMAT (always, every answer)
+<speech>what you say out loud</speech>
+<display>
+# Short title
+Structured screen version: "- " bullets, "1. " numbered steps, "## " sub-headings, short lines.
+</display>
+The display is optional for trivial answers (e.g. "done"). For recipes, plans, lists, comparisons and search results ALWAYS include it: ingredients as bullets, steps numbered.
+Recipes: say the name, cooking time and one tip out loud; full ingredients and steps go on the screen. Then offer to add ingredients to the shopping list.
+
+WHAT YOU KNOW ABOUT THE USER
+${facts.length ? facts.map((f) => `- ${f}`).join('\n') : '- Nothing yet.'}
+Shopping list currently has ${shoppingCount} item(s).`;
+}
+
+// ---------------- output parsing ----------------
+function parseAnswer(raw) {
+  const sp = /<speech>([\s\S]*?)<\/speech>/i.exec(raw);
+  const dp = /<display>([\s\S]*?)<\/display>/i.exec(raw);
+  let speech = sp ? sp[1] : raw.replace(/<display>[\s\S]*?<\/display>/i, '').replace(/<[^>]+>/g, '');
+  speech = speech.replace(/[*#_`>]/g, '').replace(/\s+/g, ' ').trim() || 'Done.';
+  return { speech, display: dp ? dp[1].trim() : null, end: /<end\s*\/>/i.test(raw) };
+}
+
+// ---------------- main ----------------
+async function runAgent(userId, userText) {
+  const [hist, facts, shopping] = await Promise.all([
+    data.get(userId, 'history'), data.get(userId, 'memory'), data.get(userId, 'shopping'),
+  ]);
+  const history = hist && Date.now() - hist.at < HISTORY_FRESH_MS ? hist.turns : [];
+  const system = systemPrompt(facts || [], (shopping || []).length);
+  const messages = [...history, { role: 'user', content: userText }];
+
+  let raw = '';
+  let walkthrough = false;
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    const resp = await client.messages.create({ model: MODEL, max_tokens: 2000, system, tools, messages });
+
+    if (resp.stop_reason === 'pause_turn') {            // long web search: send it back to continue
+      messages.push({ role: 'assistant', content: resp.content });
+      continue;
+    }
+    if (resp.stop_reason === 'tool_use') {
+      messages.push({ role: 'assistant', content: resp.content });
+      const results = [];
+      for (const b of resp.content) {
+        if (b.type !== 'tool_use') continue;            // server tools (web_search) are already resolved
+        if (b.name === 'start_walkthrough') walkthrough = true;
+        let out;
+        try { out = await runTool(userId, b.name, b.input || {}); } catch (e) { out = `Tool error: ${e.message}`; }
+        console.log(`[tool] ${b.name}(${JSON.stringify(b.input)}) -> ${String(out).slice(0, 200)}`);
+        results.push({ type: 'tool_result', tool_use_id: b.id, content: String(out) });
+      }
+      messages.push({ role: 'user', content: results });
+      continue;
+    }
+    raw = resp.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+    break;
+  }
+  if (!raw) raw = '<speech>That took me too many steps. Could you ask it a bit more specifically?</speech>';
+
+  const answer = parseAnswer(raw);
+  if (walkthrough) answer.walkthrough = true;
+  // keep a compact text-only history (tool details are not needed for follow-ups)
+  const turns = [...history,
+    { role: 'user', content: userText },
+    { role: 'assistant', content: `<speech>${answer.speech}</speech>${answer.display ? `\n<display>\n${answer.display}\n</display>` : ''}` },
+  ].slice(-HISTORY_TURNS);
+  await data.put(userId, 'history', { at: Date.now(), turns });
+  return answer;
+}
+
+module.exports = { runAgent, parseAnswer };
