@@ -83,7 +83,7 @@ const tools = [
   },
   {
     name: 'get_ski_report',
-    description: 'Live ski report for Bansko, Borovets, Pamporovo or Dobrinishte: resort open or closed, lifts and slopes open, snow depth, report date; for Bansko also the official lift and slope list and resort notice. Use it for ski conditions, open lifts or runs and reported snow.',
+    description: 'Live ski report for Bansko, Borovets, Pamporovo or Dobrinishte: resort open or closed, lifts and slopes open, snow depth, report date, plus the resort\'s own live status (Bansko and Borovets: lift and slope lists; Pamporovo: open counts and notice). Vitosha has no live source. Use it for ski conditions, open lifts or runs and reported snow.',
     input_schema: {
       type: 'object',
       properties: { resort: { type: 'string', description: 'Resort name, e.g. "Bansko".' } },

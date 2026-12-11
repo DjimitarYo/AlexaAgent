@@ -96,7 +96,9 @@ Update later: edit code or automations.json, then `sam build && sam deploy`.
   places use the regions on a straight line), plus BGtoll toll-camera congestion (bgtoll.bg, current vs usual speed,
   every 15 min). No drive times: no free local ETA source exists.
 - get_ski_report: Bansko, Borovets, Pamporovo, Dobrinishte. skiresort.com snow report (status, open lifts/km, snow depth,
-  report date) plus, for Bansko, the official banskoski.com lift and slope list and notice. Other resorts use web_search.
+  report date) plus the resort's own site: banskoski.com and borovets-bg.com (lift and slope lists, snow cover),
+  pamporovo.me (open counts and notice). Vitosha publishes no live lift status, so it uses web_search.
+- If both road feeds fail, the tool tells Claude to search today's Bulgarian road reports ("пътна обстановка") instead.
 - Weather, road and ski answers are cached (30 min / 5 min / 30 min) in DataTable under the pseudo-user `_cache`; the big
   road feeds are kept in memory only. Each fetch logs `[api] <source> HTTP <status> bytes=.. ms=..`.
 - Cost guards: max 6 tool calls per question, `[cost]` log line per answer, daily total in DataTable (`_usage`), and a soft

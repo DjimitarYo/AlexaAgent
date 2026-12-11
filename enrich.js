@@ -31,15 +31,24 @@ async function cached(key, ttlMs, fn) {
 
 const UA = 'home-agent/1.0 (personal Alexa skill; low volume, cached)';
 
-async function getText(url, label) {
+async function getText(url, label, timeoutMs = HTTP_TIMEOUT_MS) {
   const t0 = Date.now();
-  const res = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'text/html,application/json' }, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
-  const body = await res.text();
+  let res; let body;
+  try {
+    res = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'text/html,application/json' }, signal: AbortSignal.timeout(timeoutMs) });
+    body = await res.text();
+  } catch (e) {
+    // name/cause tell timeout (TimeoutError) from refused or reset connections (cause.code ECONNRESET, ENOTFOUND, ...)
+    const why = [e.name, e.cause && (e.cause.code || e.cause.message), e.message].filter(Boolean).join(' ');
+    console.warn(`[api] ${label} FAILED ${why} ms=${Date.now() - t0}`);
+    throw e;
+  }
   console.log(`[api] ${label} HTTP ${res.status} bytes=${body.length} ms=${Date.now() - t0}`);
   if (!res.ok) throw new Error(`${label} HTTP ${res.status}`);
   return body;
 }
-const getJson = async (url, label) => JSON.parse(await getText(url, label));
+const getJson = async (url, label, timeoutMs) => JSON.parse(await getText(url, label, timeoutMs));
+const FEED_TIMEOUT_MS = 9000;   // the road feeds are 0.7-0.9 MB; the worker has time, Alexa is already told "let me check"
 
 // Big shared feeds (hundreds of KB) are kept only in memory, never in DynamoDB (400 KB item limit).
 const rawMem = new Map();
@@ -287,18 +296,19 @@ async function getRoadInfo({ destination, area, origin } = {}) {
     keep = (p) => km(p, loc) <= 25;
     label = `around ${short(loc)}`;
   }
+  const searchHint = dest ? `${short(dest)} днес` : `${area ? short(await geocode(area)) : 'София'} днес`;
   const cacheKey = `road:${label}:${regions.join('|')}`;
   return cached(cacheKey, 5 * 60e3, async () => {
     const [api, toll] = await Promise.allSettled([
-      memCached('api.bg', 10 * 60e3, () => getJson(API_BG_URL, 'api.bg')),
-      memCached('bgtoll', 5 * 60e3, () => getJson(BGTOLL_URL, 'bgtoll')),
+      memCached('api.bg', 10 * 60e3, () => getJson(API_BG_URL, 'api.bg', FEED_TIMEOUT_MS)),
+      memCached('bgtoll', 5 * 60e3, () => getJson(BGTOLL_URL, 'bgtoll', FEED_TIMEOUT_MS)),
     ]);
     const lines = [`Roads ${label} (regions: ${regions.join(', ')})`];
     lines.push('Official restrictions (АПИ, Bulgarian text; translate when speaking):');
     if (api.status === 'fulfilled' && Array.isArray(api.value)) {
       const rel = apiRelevant(api.value, regions, Date.now(), roads);
       lines.push(...(rel.length ? formatApi(rel) : ['- none in these regions']));
-    } else lines.push('- unavailable right now');
+    } else lines.push(`- unavailable right now: do one web_search for "пътна обстановка ${searchHint}" (today's road reports) and use only items dated today`);
     lines.push('Live congestion (BGtoll toll cameras, updated every 15 min):');
     if (toll.status === 'fulfilled' && toll.value && toll.value.points) {
       lines.push(...formatBgtoll(bgtollRelevant(toll.value, keep), toll.value.source_age_minutes));
@@ -308,7 +318,7 @@ async function getRoadInfo({ destination, area, origin } = {}) {
     return lines.join('\n');
   }).catch((e) => {
     console.warn(`[road] ${e.message}`);
-    return 'Road information is unavailable right now (АПИ and BGtoll did not answer). Say so; do not guess.';
+    return `The road data feeds did not answer. Do one web_search for "пътна обстановка ${searchHint}" (today's Bulgarian road reports), use only items dated today, and say the information comes from news reports. If that finds nothing, say so; do not guess.`;
   });
 }
 
@@ -317,8 +327,8 @@ async function getRoadInfo({ destination, area, origin } = {}) {
 // skiresort.com: snow depth, lifts and slopes open, resort status and the report date for every resort.
 const SKI_PAGES = {
   bansko: { official: 'https://banskoski.com/en/page/lifts-and-ski-slopes', skiresort: 'https://www.skiresort.com/en/ski-resort/bansko/snow-report/' },
-  borovets: { skiresort: 'https://www.skiresort.com/en/ski-resort/borovets/snow-report/' },
-  pamporovo: { skiresort: 'https://www.skiresort.com/en/ski-resort/pamporovo/snow-report/' },
+  borovets: { official: 'https://www.borovets-bg.com/en/information/lifts-status', skiresort: 'https://www.skiresort.com/en/ski-resort/borovets/snow-report/' },
+  pamporovo: { official: 'https://pamporovo.me/en', skiresort: 'https://www.skiresort.com/en/ski-resort/pamporovo/snow-report/' },
   dobrinishte: { skiresort: 'https://www.skiresort.com/en/ski-resort/dobrinishte/' },
 };
 const decode = (s) => String(s || '').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/\s+/g, ' ').trim();
@@ -345,14 +355,35 @@ function parseBanskoski(html) {
   return { lifts, slopes, snow, news: news ? decode(news.replace(/<[^>]+>/g, '')) : '' };
 }
 
+// borovets-bg.com: every page carries the header dropdown: "0/12 Open lifts", "0/31 Open slopes", "20 cm - 15 cm Snow cover"
+// and one list of lifts__item rows (lifts first, then slopes) with data-status="open|closed|...".
+function parseBorovets(html) {
+  const counts = {};
+  for (const m of html.matchAll(/top-menu__button-count">\s*(\d+)\s*\/\s*(\d+)\s*<[\s\S]{0,700}?button-hover-inner">\s*Open (lifts|slopes)/g)) counts[m[3]] = { open: +m[1], total: +m[2] };
+  const rows = [...html.matchAll(/lifts__item js-filter-box" data-status="([a-z_-]+)"[\s\S]*?lifts__item-title">\s*([^<]+?)\s*</g)]
+    .map((m) => ({ name: decode(m[2]).replace(/ - Closed for the summer$/i, ''), open: m[1] !== 'closed', partly: /part/.test(m[1]) }));
+  const nl = counts.lifts ? counts.lifts.total : 0;
+  const snowM = /(\d+)\s*cm\s*-\s*(\d+)\s*cm\s*<\/span>[\s\S]{0,800}?Snow cover/.exec(html);
+  return { lifts: rows.slice(0, nl), slopes: rows.slice(nl), counts, snow: snowM ? [`${snowM[1]} cm top, ${snowM[2]} cm base`] : [], news: '' };
+}
+
+// pamporovo.me (server-rendered Angular): only the open-lift and open-slope counts and the news ticker are in the page.
+function parsePamporovo(html) {
+  const badge = (icon) => { const i = html.indexOf(`img/${icon}.svg`); const m = i >= 0 && /menu-icon-badge[^>]*>[\s\S]{0,200}?>\s*(\d+)\s*</.exec(html.slice(i, i + 1500)); return m ? +m[1] : null; };
+  const news = (/sliding-text[^>]*>[\s\S]{0,300}?<p>([\s\S]*?)<\/p>/.exec(html) || [])[1];
+  return { lifts: [], slopes: [], counts: { lifts: { open: badge('lift') }, slopes: { open: badge('ski') } }, snow: [], news: news ? decode(news.replace(/<[^>]+>/g, '')) : '' };
+}
+
+const OFFICIAL = { bansko: ['banskoski.com', parseBanskoski], borovets: ['borovets-bg.com', parseBorovets], pamporovo: ['pamporovo.me', parsePamporovo] };
+
 async function getSkiReport({ resort } = {}) {
   const r = findResort(resort);
   const key = r && Object.keys(RESORTS).find((k) => RESORTS[k] === r);
   const pages = key && SKI_PAGES[key];
-  if (!pages) return `No snow report source for "${resort}". Supported: Bansko, Borovets, Pamporovo, Dobrinishte. Use web_search instead.`;
+  if (!pages) return `No snow report source for "${resort}". Supported: Bansko, Borovets, Pamporovo, Dobrinishte. Vitosha has no live lift status online; use web_search for news about its lifts.`;
   return cached(`ski:${key}`, 30 * 60e3, async () => {
     const [off, sr] = await Promise.allSettled([
-      pages.official ? getText(pages.official, `ski-official-${key}`) : Promise.resolve(null),
+      pages.official ? getText(pages.official, `ski-official-${key}`, FEED_TIMEOUT_MS) : Promise.resolve(null),
       getText(pages.skiresort, `skiresort-${key}`),
     ]);
     const lines = [`${r.name} ski report:`];
@@ -363,16 +394,18 @@ async function getSkiReport({ resort } = {}) {
       if (s.snowTop || s.snowBase) lines.push(`- snow depth: ${s.snowTop || '?'} cm top, ${s.snowBase || '?'} cm base${s.quality && s.quality !== '-' ? `, ${s.quality.toLowerCase()}` : ''}${s.lastSnow && s.lastSnow !== '-' ? `, last snowfall ${s.lastSnow}` : ''}`);
       if (s.seasonStart) lines.push(`- season: ${s.seasonStart} to ${s.seasonEnd || '?'}`);
     } else lines.push('- skiresort.com report unavailable right now');
-    if (off.status === 'fulfilled' && off.value) {
-      const b = parseBanskoski(off.value);
-      if (b.lifts.length) {
-        const open = (xs) => xs.filter((x) => x.open).map((x) => x.name);
-        lines.push(`- official banskoski.com (live): lifts open ${open(b.lifts).length} of ${b.lifts.length}: ${open(b.lifts).join(', ') || 'none'}`);
-        lines.push(`- slopes open ${open(b.slopes).length} of ${b.slopes.length}: ${open(b.slopes).join(', ') || 'none'}`);
-      }
+    const [site, parse] = OFFICIAL[key] || [];
+    if (off.status === 'fulfilled' && off.value && parse) {
+      const b = parse(off.value);
+      const open = (xs) => xs.filter((x) => x.open).map((x) => x.name + (x.partly ? ' (partly)' : ''));
+      const c = b.counts || {};
+      if (b.lifts.length) lines.push(`- official ${site} (live): lifts open ${open(b.lifts).length} of ${b.lifts.length}: ${open(b.lifts).join(', ') || 'none'}`);
+      else if (c.lifts && c.lifts.open != null) lines.push(`- official ${site} (live): ${c.lifts.open} lifts open`);
+      if (b.slopes.length) lines.push(`- slopes open ${open(b.slopes).length} of ${b.slopes.length}: ${open(b.slopes).join(', ') || 'none'}`);
+      else if (c.slopes && c.slopes.open != null) lines.push(`- ${c.slopes.open} slopes open`);
       if (b.snow.length) lines.push(`- official snow cover: ${b.snow.join(', ')}`);
       if (b.news) lines.push(`- resort notice: ${b.news.slice(0, 300)}`);
-    } else if (pages.official) lines.push('- official banskoski.com status unavailable right now');
+    } else if (pages.official) lines.push(`- official ${site} status unavailable right now`);
     if (sr.status !== 'fulfilled' && !(off.status === 'fulfilled' && off.value)) throw new Error('all ski sources failed');
     return lines.join('\n');
   }).catch((e) => {
@@ -383,5 +416,5 @@ async function getSkiReport({ resort } = {}) {
 
 module.exports = {
   getWeather, getRoadInfo, getSkiReport, geocode, findResort, cached, RESORTS,
-  _internal: { summarizeLocation, forecastUrl, km, kmToSegment, nearPath, parseBgDate, apiRelevant, formatApi, bgtollRelevant, formatBgtoll, parseSkiresort, parseBanskoski, regionBg, CORRIDORS },
+  _internal: { summarizeLocation, forecastUrl, km, kmToSegment, nearPath, parseBgDate, apiRelevant, formatApi, bgtollRelevant, formatBgtoll, parseSkiresort, parseBanskoski, parseBorovets, parsePamporovo, regionBg, CORRIDORS },
 };
