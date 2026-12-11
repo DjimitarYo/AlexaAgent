@@ -59,7 +59,7 @@ Resources:
         Variables:
           JOBS_TABLE: !Ref JobsTable
           DATA_TABLE: !Ref DataTable
-          SEARCH_COUNTRY: BG
+          SEARCH_CITY: Sofia
           ALEXA_SKILL_ID: !Ref AlexaSkillId
           ANTHROPIC_API_KEY_PARAM: !Ref AnthropicApiKeyParam
           ALLOWED_USER_IDS: !Ref AllowedUserIds

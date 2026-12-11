@@ -44,7 +44,14 @@ const tools = [
     name: 'web_search',
     max_uses: 3,
     allowed_callers: ['direct'],
-    user_location: { type: 'approximate', country: process.env.SEARCH_COUNTRY || 'BG', timezone: TZ },
+    // Web search rejects some country codes (BG gives 400 "Country code BG is not supported"),
+    // so send country only when SEARCH_COUNTRY is set; city and timezone still localize results.
+    user_location: {
+      type: 'approximate',
+      city: process.env.SEARCH_CITY || 'Sofia',
+      timezone: TZ,
+      ...(process.env.SEARCH_COUNTRY ? { country: process.env.SEARCH_COUNTRY } : {}),
+    },
   },
   {
     name: 'shopping_list',
