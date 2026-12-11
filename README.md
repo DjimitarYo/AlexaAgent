@@ -72,7 +72,7 @@ Prereqs: AWS account, AWS CLI (`aws configure`), SAM CLI, Node 22.
    Answer the prompts: stack name `home-agent`, AlexaSkillId, AnthropicApiKey, leave AllowedUserIds empty for now.
 3. Copy the `FunctionArn` output. In the Alexa console go to Endpoint, choose AWS Lambda ARN, paste it as Default Region, then Save.
 4. Test ("open home agent"). Find your userId in CloudWatch Logs (`sam logs -n AgentFunction --tail`),
-   then run `sam deploy` again with AllowedUserIds set to it.
+   then set AllowedUserIds in samconfig.toml and run `sam build && sam deploy` (see the Workflow section below).
 Update later: edit code or automations.json, then `sam build && sam deploy`.
 
 
@@ -102,4 +102,6 @@ Code lives in GitHub (main). Deploy from CloudShell:
   git clone https://github.com/DjimitarYo/AlexaAgent.git alexa-agent   (first time; later: cd alexa-agent && git pull)
   sam build && sam deploy
 samconfig.toml is NOT in git (it holds account-specific settings: skill ID, allowed user, model). It lives only in CloudShell.
-To change a parameter permanently: sam deploy --guided  (answer Y to "Save arguments to configuration file").
+To change a parameter permanently, edit parameter_overrides in samconfig.toml in CloudShell, then sam build && sam deploy
+(full commands: ../RUNBOOK.md section 3, outside this repo). `--parameter-overrides` on the command line is not saved.
+Avoid `sam deploy --guided` after the first deploy: it asks for AnthropicApiKey again, and a blank answer may overwrite the key.
