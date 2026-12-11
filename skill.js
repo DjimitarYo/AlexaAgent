@@ -6,6 +6,11 @@ const { data } = require('./data');
 const SKILL_ID = process.env.ALEXA_SKILL_ID; // amzn1.ask.skill.xxxx — rejects requests from other skills
 const ALLOWED_USERS = (process.env.ALLOWED_USER_IDS || '').split(',').map((s) => s.trim()).filter(Boolean);
 const ANSWER_BUDGET_MS = 6500; // Alexa gives the endpoint ~8 s; keep a safety margin
+const PENDING_FRESH_MS = 5 * 60e3; // an unanswered job older than this is ignored
+// After "this one's taking longer", any short reply ("okay", "yes", "result", "give me the result") collects it.
+const RESULT_RE = /\b(result|results|answer|ready|done|finished|tell me|go ahead)\b/i;
+const WAIT_SPEECH = 'This one is taking a little longer. Say okay in a few seconds and I will read it out.';
+const WAIT_REPROMPT = 'Say okay when you are ready for the answer.';
 
 // ---------- helpers ----------
 const userIdOf = (h) => Alexa.getUserId(h.requestEnvelope);
@@ -113,6 +118,24 @@ async function respond(h, question, answer) {
   return rb.reprompt('Anything else?').getResponse();
 }
 
+// The job started by the last question, if it is recent and nobody has collected the answer yet.
+async function pendingJob(uid) {
+  const job = await store.get(uid);
+  if (!job) return null;
+  const started = Number(String(job.jobId || '').split('-')[0]);
+  return started && Date.now() - started < PENDING_FRESH_MS ? job : null;
+}
+
+// Read out a pending answer, waiting up to the Alexa budget if it is still running.
+async function deliverPending(h, uid, job) {
+  let answer = job.done ? job.answer : await store.wait(uid, job.jobId, ANSWER_BUDGET_MS);
+  if (answer === null || answer === undefined) {
+    return h.responseBuilder.speak('Almost there. Say okay again in a moment.').reprompt(WAIT_REPROMPT).getResponse();
+  }
+  await store.clear(uid);
+  return respond(h, job.question, answer);
+}
+
 async function progressive(h, speech) {
   // "Let me check…" while the agent works. Purely cosmetic; failures are ignored.
   try {
@@ -149,16 +172,15 @@ const ChatHandler = {
     if (!q) return h.responseBuilder.speak('Sorry, I did not catch that.').reprompt('Say it again?').getResponse();
 
     const uid = userIdOf(h);
+    const job = await pendingJob(uid);
+    if (job && (q.trim().split(/\s+/).length <= 4 || RESULT_RE.test(q))) return deliverPending(h, uid, job);
     await progressive(h, 'Let me check.');
 
     const jobId = await store.start(uid, q);
     const answer = await store.wait(uid, jobId, ANSWER_BUDGET_MS);
 
     if (answer === null) {
-      return h.responseBuilder
-        .speak('Give me a few more seconds on that one. Say "what is the result" when you want it.')
-        .reprompt('Say "what is the result" when you are ready.')
-        .getResponse();
+      return h.responseBuilder.speak(WAIT_SPEECH).reprompt(WAIT_REPROMPT).getResponse();
     }
     await store.clear(uid);
     return respond(h, q, answer);
@@ -170,11 +192,9 @@ const ResultHandler = {
     && Alexa.getIntentName(h.requestEnvelope) === 'ResultIntent',
   async handle(h) {
     const uid = userIdOf(h);
-    const job = await store.get(uid);
-    if (!job) return h.responseBuilder.speak('Nothing is pending.').reprompt('What next?').getResponse();
-    if (!job.done) return h.responseBuilder.speak('Still working on it. Ask again in a moment.').reprompt('Ask again soon.').getResponse();
-    await store.clear(uid);
-    return respond(h, job.question, job.answer);
+    const job = await pendingJob(uid);
+    if (!job) return h.responseBuilder.speak('Nothing is pending. What would you like?').reprompt('What next?').getResponse();
+    return deliverPending(h, uid, job);
   },
 };
 

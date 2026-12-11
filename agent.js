@@ -24,8 +24,9 @@ function getClient() {
 const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';           // search / reasoning / recipes
 const FAST_MODEL = process.env.CLAUDE_FAST_MODEL || 'claude-haiku-5-5';   // simple commands
 const ROUTING = (process.env.MODEL_ROUTING || 'on') !== 'off';
-// Effort: unset = model default (Sonnet 5.5: high, Haiku 5.5: medium). Lower = less thinking = faster.
-const SMART_EFFORT = process.env.CLAUDE_EFFORT || '';
+// Effort: lower = less thinking = faster. Sonnet 5.5 defaults to high, which is slow for voice; medium keeps
+// search answers solid. Set CLAUDE_EFFORT=low to go faster, or =high for the old behaviour.
+const SMART_EFFORT = process.env.CLAUDE_EFFORT || 'medium';
 const FAST_EFFORT = process.env.CLAUDE_FAST_EFFORT || 'low';
 const TZ = process.env.TZ_NAME || 'Europe/Sofia';
 const MAX_ROUNDS = 8;
@@ -183,7 +184,11 @@ function stableSystemPrompt() {
 HOW TO TALK
 - Sound like a person in a real conversation: warm, natural, contractions, no robotic phrasing. Vary your openings; don't start every answer the same way.
 - Speech is listened to, not read: short sentences, no lists or symbols, numbers said naturally. Usually 1 to 4 sentences. Give the gist out loud and put the details on the screen.
-- It's fine to ask a short follow-up question or offer one useful next step, but only one.
+- Answer and stop. Don't end with a question or an offer by default. Add one short offer only when the next step is obvious and clearly useful (e.g. adding recipe ingredients to the shopping list).
+- When the user asks for something, or says yes to something you offered, do it right away in this same turn: search, then answer. Never ask permission to search, and don't ask for details you can reasonably assume (the user lives near Sofia, Bulgaria).
+- Never make up numbers (temperatures, prices, snow depth, times, scores). Get them from web_search in this turn, or say you couldn't find them.
+- If sources are thin or disagree, give your best answer with one light caveat. Don't list which sources were stale.
+- Your earlier answers in this conversation were based on the tools you used at the time (tool details are not kept; answers marked [searched] came from web_search). Stand by them. Never announce a correction, never say "I need to correct myself", and never say an earlier answer wasn't backed by a search. If new results differ, just give the current figure naturally.
 - If the user says goodbye or is clearly done, say a short goodbye and add <end/>.
 
 WHAT YOU CAN DO (and ONLY this)
@@ -218,17 +223,22 @@ Shopping list currently has ${shoppingCount} item(s).`;
 }
 
 // ---------------- model routing ----------------
+// Haiku only for plain commands (list, memory, time). Replies like "yes", "sure" or "ok" usually accept an offer
+// that needs a search, so they go to the smart model, and so does anything after the assistant asked a question.
 // GUESS: keyword rules tuned for how I expect the skill to be used. No extra model call (that would cost latency).
 // Order matters: anything that smells like search/reasoning goes to the smart model, even if it also
 // mentions the list or the time ("what time does Lidl close" -> smart). Unknown -> smart (safe default).
 const SMART_RE = /\b(weather|forecast|rain|news|price|prices|cost|costs|cheap|open|opens|close|closes|closing|hours|recipe|recipes|cook|bake|ingredients? for|how (do|does|to|long|much|many|can|should)|why|explain|compare|difference|best|recommend|suggest|plan|idea|ideas|step by step|walk me through|guide me|search|look up|find|latest|score|match|translate|who (is|was|won)|when (is|was|does)|where)\b/i;
-const FAST_RE = /\b(shopping|list|add|remove|delete|put|take off|remember|forget|what do you (know|remember)|what time is it|time is it|what('s| is) the (time|date)|today'?s date|what day|thanks|thank you|bye|goodbye|good night|stop|cancel|yes|yeah|yep|no|nope|ok|okay|sure|hi|hello|hey|turn (on|off)|switch (on|off)|run|trigger|start)\b/i;
+const FAST_RE = /\b(shopping|list|add|remove|delete|put|take off|remember|forget|what do you (know|remember)|what time is it|time is it|what('s| is) the (time|date)|today'?s date|what day|turn (on|off)|switch (on|off))\b/i;
 const FAST_MAX_WORDS = 14;
 
-function pickRoute(userText) {
+function pickRoute(userText, history = []) {
   if (!ROUTING) return 'smart';
   const t = String(userText || '').trim();
   if (SMART_RE.test(t)) return 'smart';
+  const last = history[history.length - 1];
+  const lastSpeech = last && last.role === 'assistant' ? (/<speech>([\s\S]*?)<\/speech>/i.exec(String(last.content)) || [])[1] || '' : '';
+  if (/\?\s*$/.test(lastSpeech)) return 'smart';      // a reply to our question: keep the full model
   if (t.split(/\s+/).length <= FAST_MAX_WORDS && FAST_RE.test(t)) return 'fast';
   return 'smart';
 }
@@ -248,7 +258,7 @@ async function runAgent(userId, userText) {
     data.get(userId, 'history'), data.get(userId, 'memory'), data.get(userId, 'shopping'),
   ]);
   const history = hist && Date.now() - hist.at < HISTORY_FRESH_MS ? hist.turns : [];
-  const route = pickRoute(userText);
+  const route = pickRoute(userText, history);
   const model = route === 'fast' ? FAST_MODEL : MODEL;
   const effort = route === 'fast' ? FAST_EFFORT : SMART_EFFORT;
   // Cache order is tools -> system -> messages. Breakpoint 1 (1 h TTL) covers tools + stable system;
@@ -264,6 +274,7 @@ async function runAgent(userId, userText) {
   const client = await getClient();
   let raw = '';
   let walkthrough = false;
+  let searched = false;
   for (let round = 0; round < MAX_ROUNDS; round++) {
     const resp = await client.messages.create({
       model, max_tokens: 2000, system, tools, messages,
@@ -274,6 +285,7 @@ async function runAgent(userId, userText) {
     console.log(`[llm] route=${route} model=${model} round=${round} stop=${resp.stop_reason} ms=${Date.now() - t0} ` +
       `in=${u.input_tokens} cache_read=${u.cache_read_input_tokens} cache_write=${u.cache_creation_input_tokens} out=${u.output_tokens}`);
 
+    if (resp.content.some((b) => b.type === 'server_tool_use' || b.type === 'web_search_tool_result')) searched = true;
     if (resp.stop_reason === 'pause_turn') {            // long web search: send it back to continue
       messages.push({ role: 'assistant', content: resp.content });
       continue;
@@ -302,7 +314,7 @@ async function runAgent(userId, userText) {
   // keep a compact text-only history (tool details are not needed for follow-ups)
   const turns = [...history,
     { role: 'user', content: userText },
-    { role: 'assistant', content: `<speech>${answer.speech}</speech>${answer.display ? `\n<display>\n${answer.display}\n</display>` : ''}` },
+    { role: 'assistant', content: `${searched ? '[searched] ' : ''}<speech>${answer.speech}</speech>${answer.display ? `\n<display>\n${answer.display}\n</display>` : ''}` },
   ].slice(-HISTORY_TURNS);
   await data.put(userId, 'history', { at: Date.now(), turns });
   return answer;

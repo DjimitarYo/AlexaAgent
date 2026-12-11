@@ -27,7 +27,7 @@ function memoryStore() {
     },
     async get(userId) {
       const j = jobs.get(userId);
-      return j ? { done: j.done, answer: j.answer, question: j.question } : null;
+      return j ? { jobId: j.jobId, done: j.done, answer: j.answer, question: j.question } : null;
     },
     async clear(userId) { jobs.delete(userId); },
   };
@@ -69,7 +69,7 @@ function lambdaStore() {
     },
     async get(userId) {
       const { Item } = await db.send(new GetCommand({ TableName: TABLE, Key: { userId } }));
-      return Item ? { done: Item.status === 'done', answer: Item.answer, question: Item.question } : null;
+      return Item ? { jobId: Item.jobId, done: Item.status === 'done', answer: Item.answer, question: Item.question } : null;
     },
     async clear(userId) {
       await db.send(new DeleteCommand({ TableName: TABLE, Key: { userId } }));
