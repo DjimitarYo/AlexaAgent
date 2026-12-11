@@ -4,4 +4,5 @@ samconfig.toml
 .env
 data/
 *.zip
-automations.json   # real webhook URLs are secrets; see automations.example.json
+# real webhook URLs are secrets; see automations.example.json
+automations.json
