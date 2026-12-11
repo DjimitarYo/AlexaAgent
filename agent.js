@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const Anthropic = require('@anthropic-ai/sdk');
 const { data } = require('./data');
-const { getWeather, getTraffic } = require('./enrich');
+const { getWeather, getRoadInfo, getSkiReport } = require('./enrich');
 const { callCost, spentToday, addSpend, DAILY_BUDGET_USD } = require('./cost');
 
 // API key: ANTHROPIC_API_KEY env var (Docker/local), or on Lambda an SSM SecureString named by
@@ -58,15 +58,6 @@ const tools = [
     },
   },
   {
-    // Reads a page whose URL is already in the conversation (the ski report links in the system prompt,
-    // or search results). Locked to snow-report sites, so it can't wander the web. No fee beyond page tokens.
-    type: 'web_fetch_20250910',
-    name: 'web_fetch',
-    max_uses: 2,
-    max_content_tokens: 8000,
-    allowed_domains: ['skiresort.com', 'skiresort.info', 'onthesnow.co.uk', 'snow-forecast.com', 'banskoski.com'],
-  },
-  {
     name: 'get_weather',
     description: 'Weather now and daily forecast from Open-Meteo (structured model data, fast and free). Use it for ALL weather questions instead of web_search. For ski resorts (Bansko, Borovets, Pamporovo, Vitosha, Dobrinishte) it returns base and top-of-mountain conditions, freezing level and new snow.',
     input_schema: {
@@ -79,15 +70,24 @@ const tools = [
     },
   },
   {
-    name: 'get_traffic',
-    description: 'Live road traffic from TomTom. With destination: drive time now vs. without traffic, delay, and incidents on the route (jams, roadworks, closures). Without destination: current incidents around a place (default home, Sofia). Use it for any "how is the road / traffic / how long to drive" question.',
+    name: 'get_road_info',
+    description: 'Bulgarian road conditions from local sources: official АПИ road closures, roadworks, reversible lanes and weather warnings (text in Bulgarian), plus live congestion from BGtoll toll cameras (current vs usual speed, every 15 min). With destination: the roads on the way from home (Sofia). Without destination: around a place. Use it for any "how is the road / traffic / roads to X" question. It has no drive times.',
     input_schema: {
       type: 'object',
       properties: {
         destination: { type: 'string', description: 'Where the user is driving to, e.g. "Bansko".' },
         origin: { type: 'string', description: 'Start point. Default: home (Sofia).' },
-        area: { type: 'string', description: 'Place to list incidents around, when there is no destination.' },
+        area: { type: 'string', description: 'Place to check around, when there is no destination.' },
       },
+    },
+  },
+  {
+    name: 'get_ski_report',
+    description: 'Live ski report for Bansko, Borovets, Pamporovo or Dobrinishte: resort open or closed, lifts and slopes open, snow depth, report date; for Bansko also the official lift and slope list and resort notice. Use it for ski conditions, open lifts or runs and reported snow.',
+    input_schema: {
+      type: 'object',
+      properties: { resort: { type: 'string', description: 'Resort name, e.g. "Bansko".' } },
+      required: ['resort'],
     },
   },
   {
@@ -148,9 +148,10 @@ if (Object.keys(automations).length) {
 }
 
 const norm = (s) => s.trim().toLowerCase();
-// Over the daily budget the agent keeps the free tools (weather, traffic, lists) but loses the paid web tools.
-const WEB_TOOLS = new Set(['web_search', 'web_fetch']);
+// Over the daily budget the agent keeps the free tools (weather, roads, ski reports, lists) but loses the paid web tools.
+const WEB_TOOLS = new Set(['web_search']);
 const budgetTools = tools.filter((t) => !WEB_TOOLS.has(t.name));
+const DATA_TOOLS = new Set(['get_weather', 'get_road_info', 'get_ski_report']);
 
 async function runTool(userId, name, input) {
   switch (name) {
@@ -160,8 +161,11 @@ async function runTool(userId, name, input) {
     case 'get_weather':
       return getWeather(input);
 
-    case 'get_traffic':
-      return getTraffic(input);
+    case 'get_road_info':
+      return getRoadInfo(input);
+
+    case 'get_ski_report':
+      return getSkiReport(input);
 
     case 'start_walkthrough': {
       const steps = (input.steps || []).map((x) => String(x).trim()).filter(Boolean);
@@ -234,16 +238,13 @@ HOW TO TALK
 - When the user asks for something, or says yes to something you offered, do it right away in this same turn: search, then answer. Never ask permission to search, and don't ask for details you can reasonably assume (the user lives near Sofia, Bulgaria).
 - Never make up numbers (temperatures, prices, snow depth, times, scores). Get them from a tool in this turn, or say you couldn't find them.
 - If sources are thin or disagree, give your best answer with one light caveat. Don't list which sources were stale.
-- Your earlier answers in this conversation were based on the tools you used at the time (tool details are not kept; answers marked [searched] came from web_search). Stand by them. Never announce a correction, never say "I need to correct myself", and never say an earlier answer wasn't backed by a search. If new results differ, just give the current figure naturally.
+- Your earlier answers in this conversation were based on the tools you used at the time (tool details are not kept; answers marked [searched] came from web_search or a live data tool). Stand by them. Never announce a correction, never say "I need to correct myself", and never say an earlier answer wasn't backed by a search. If new results differ, just give the current figure naturally.
 - If the user says goodbye or is clearly done, say a short goodbye and add <end/>.
 
 WHAT YOU CAN DO (and ONLY this)
 - get_weather for any weather or forecast question (never web_search for weather).
-- get_traffic for traffic, road conditions on a drive, and drive times.
-- Ski conditions (open lifts and runs, reported snow): web_fetch the resort's snow report page below and say how recent the report is; add get_weather for the mountain forecast.
-  Bansko: https://www.skiresort.com/en/ski-resort/bansko/snow-report/
-  Borovets: https://www.skiresort.com/en/ski-resort/borovets/snow-report/
-  All open resorts in Bulgaria: https://www.snow-forecast.com/countries/Bulgaria/resorts/open
+- get_road_info for traffic and road conditions in Bulgaria. Its official notices are in Bulgarian: translate and summarize them in English, keep only what matters for the drive (closures, reversible lanes, fog, ice, accidents, slow stretches) and skip far-off side roads. It has no drive times: never quote a drive time with traffic; if asked how long, give a rough normal drive time and say traffic can add to it.
+- get_ski_report for ski conditions (open lifts and runs, snow depth); say how recent the report is. Add get_weather for the mountain forecast when useful. For other resorts use web_search.
 - web_search for anything else current or factual you are not sure about (news, prices, opening hours, road closures and passes, sports, recipes). Use as few searches as you need; one good search is usually enough.
 - shopping_list: your own shopping list for the user. Use it whenever they want to add, remove or hear items.
 - memory: remember durable facts and preferences the user tells you, and use them.
@@ -272,7 +273,7 @@ function dynamicSystemPrompt(facts, shoppingCount, overBudget) {
 WHAT YOU KNOW ABOUT THE USER
 ${facts.length ? facts.map((f) => `- ${f}`).join('\n') : '- Nothing yet.'}
 Shopping list currently has ${shoppingCount} item(s).${overBudget ? `
-TODAY'S SPENDING LIMIT IS REACHED: web search and web fetch are off until tomorrow. Weather, traffic and lists still work. If the user needs a web search, say briefly that it's paused for today.` : ''}`;
+TODAY'S SPENDING LIMIT IS REACHED: web search is off until tomorrow. Weather, roads, ski reports and lists still work. If the user needs a web search, say briefly that it's paused for today.` : ''}`;
 }
 
 // ---------------- model routing ----------------
@@ -345,7 +346,7 @@ async function runAgent(userId, userText) {
     const c = callCost(model, u);
     turnCost.usd += c.usd; turnCost.searches += c.searches; turnCost.fetches += c.fetches;
 
-    if (resp.content.some((b) => ['server_tool_use', 'web_search_tool_result', 'web_fetch_tool_result'].includes(b.type))) searched = true;
+    if (resp.content.some((b) => ['server_tool_use', 'web_search_tool_result'].includes(b.type))) searched = true;
     if (resp.stop_reason === 'pause_turn') {            // long web search: send it back to continue
       messages.push({ role: 'assistant', content: resp.content });
       continue;
@@ -356,6 +357,7 @@ async function runAgent(userId, userText) {
       for (const b of resp.content) {
         if (b.type !== 'tool_use') continue;            // server tools (web_search) are already resolved
         if (b.name === 'start_walkthrough') walkthrough = true;
+        if (DATA_TOOLS.has(b.name)) searched = true;      // live data counts like a search for the [searched] tag
         let out;
         if (++toolCalls > MAX_TOOL_CALLS) out = 'Tool limit for this question reached. Answer now with what you have.';
         else {

@@ -91,10 +91,14 @@ Update later: edit code or automations.json, then `sam build && sam deploy`.
 
 ## v3: data tools and cost guards
 - get_weather: Open-Meteo forecast (free, no key). Ski resorts get base and top-of-mountain weather, freezing level and new snow.
-- get_traffic: TomTom live traffic (free tier, key in SSM `/home-agent/tomtom-api-key`). Drive time with traffic, delay and
-  incidents on the route, or incidents around a place. Off until the key exists.
-- web_fetch: Claude reads the resort's snow report page (allowlisted ski sites only, max 2 pages per answer).
-- Weather and traffic answers are cached (30 min / 5 min) in DataTable under the pseudo-user `_cache`.
+- get_road_info: Bulgarian roads from local public sources, no keys. Official АПИ closures, roadworks, reversible lanes and
+  weather warnings (traffic.api.bg) filtered to the roads on the way (Bansko, Borovets, Pamporovo routes are built in; other
+  places use the regions on a straight line), plus BGtoll toll-camera congestion (bgtoll.bg, current vs usual speed,
+  every 15 min). No drive times: no free local ETA source exists.
+- get_ski_report: Bansko, Borovets, Pamporovo, Dobrinishte. skiresort.com snow report (status, open lifts/km, snow depth,
+  report date) plus, for Bansko, the official banskoski.com lift and slope list and notice. Other resorts use web_search.
+- Weather, road and ski answers are cached (30 min / 5 min / 30 min) in DataTable under the pseudo-user `_cache`; the big
+  road feeds are kept in memory only. Each fetch logs `[api] <source> HTTP <status> bytes=.. ms=..`.
 - Cost guards: max 6 tool calls per question, `[cost]` log line per answer, daily total in DataTable (`_usage`), and a soft
   daily budget (DailyBudgetUsd, default $3): above it the agent uses Haiku without web tools until midnight.
 Update an existing deployment: upload the new zip to CloudShell, then

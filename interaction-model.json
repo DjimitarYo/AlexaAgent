@@ -326,6 +326,56 @@
               "name": {
                 "value": "what do you think"
               }
+            },
+            {
+              "name": {
+                "value": "can you make it step by step"
+              }
+            },
+            {
+              "name": {
+                "value": "make it step by step"
+              }
+            },
+            {
+              "name": {
+                "value": "walk me through it"
+              }
+            },
+            {
+              "name": {
+                "value": "give me the steps one by one"
+              }
+            },
+            {
+              "name": {
+                "value": "what is the ski report for bansko"
+              }
+            },
+            {
+              "name": {
+                "value": "how much snow is there in bansko"
+              }
+            },
+            {
+              "name": {
+                "value": "which lifts are open in bansko"
+              }
+            },
+            {
+              "name": {
+                "value": "is borovets open"
+              }
+            },
+            {
+              "name": {
+                "value": "how are the roads around sofia"
+              }
+            },
+            {
+              "name": {
+                "value": "is the struma motorway closed"
+              }
             }
           ]
         }

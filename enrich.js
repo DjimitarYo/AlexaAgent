@@ -1,4 +1,5 @@
-// enrich.js — structured data tools: weather (Open-Meteo) and traffic (TomTom), with a small cache.
+// enrich.js — structured data tools: weather (Open-Meteo), Bulgarian road info (АПИ + BGtoll) and ski reports
+// (banskoski.com + skiresort.com), with a small cache.
 // Plain fetch, no SDKs. Results are short text summaries, so they cost few tokens in the conversation.
 const { data } = require('./data');
 
@@ -28,35 +29,26 @@ async function cached(key, ttlMs, fn) {
   return v;
 }
 
-async function getJson(url, label) {
-  const t0 = Date.now();
-  const res = await fetch(url, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
-  const body = await res.text();
-  console.log(`[api] ${label} HTTP ${res.status} ms=${Date.now() - t0}`);
-  if (!res.ok) throw new Error(`${label} HTTP ${res.status}: ${body.slice(0, 200)}`);
-  return JSON.parse(body);
-}
+const UA = 'home-agent/1.0 (personal Alexa skill; low volume, cached)';
 
-// ---------------- secrets ----------------
-// Same pattern as the Anthropic key: env var wins (Docker/local), else an SSM SecureString named by *_PARAM.
-const secretPromises = {};
-function getSecret(envName) {
-  if (process.env[envName]) return Promise.resolve(process.env[envName]);
-  const param = process.env[`${envName}_PARAM`];
-  if (!param) return Promise.resolve(null);
-  if (!secretPromises[envName]) {
-    secretPromises[envName] = (async () => {
-      const { SSMClient, GetParameterCommand } = require('@aws-sdk/client-ssm');
-      try {
-        const { Parameter } = await new SSMClient({}).send(new GetParameterCommand({ Name: param, WithDecryption: true }));
-        return Parameter.Value;
-      } catch (e) {
-        if (e.name === 'ParameterNotFound') { delete secretPromises[envName]; return null; }   // not set up yet; re-check next time
-        throw e;
-      }
-    })().catch((e) => { delete secretPromises[envName]; throw e; });
-  }
-  return secretPromises[envName];
+async function getText(url, label) {
+  const t0 = Date.now();
+  const res = await fetch(url, { headers: { 'User-Agent': UA, Accept: 'text/html,application/json' }, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) });
+  const body = await res.text();
+  console.log(`[api] ${label} HTTP ${res.status} bytes=${body.length} ms=${Date.now() - t0}`);
+  if (!res.ok) throw new Error(`${label} HTTP ${res.status}`);
+  return body;
+}
+const getJson = async (url, label) => JSON.parse(await getText(url, label));
+
+// Big shared feeds (hundreds of KB) are kept only in memory, never in DynamoDB (400 KB item limit).
+const rawMem = new Map();
+async function memCached(key, ttlMs, fn) {
+  const m = rawMem.get(key);
+  if (m && Date.now() - m.at < ttlMs) return m.v;
+  const v = await fn();
+  rawMem.set(key, { at: Date.now(), v });
+  return v;
 }
 
 // ---------------- places ----------------
@@ -91,7 +83,7 @@ async function geocode(place) {
     const g = j.results && j.results[0];
     if (!g) throw new Error(`Place not found: ${q}`);
     const parts = [g.name, g.admin1 !== g.name ? g.admin1 : null, g.country_code !== 'BG' ? g.country : null];
-    return { name: parts.filter(Boolean).join(', '), lat: g.latitude, lon: g.longitude };
+    return { name: parts.filter(Boolean).join(', '), lat: g.latitude, lon: g.longitude, admin1: g.admin1 || '' };
   });
 }
 
@@ -163,88 +155,233 @@ async function getWeather({ place, days, elevation } = {}) {
   });
 }
 
-// ---------------- traffic ----------------
-const TOMTOM = 'https://api.tomtom.com';
-const INCIDENT_FIELDS = '{incidents{geometry{type,coordinates},properties{iconCategory,magnitudeOfDelay,events{description},from,to,length,delay,roadNumbers}}}';
-const DELAY_WORD = { 0: 'unknown delay', 1: 'minor', 2: 'moderate', 3: 'major', 4: 'closure/indefinite' };
-const MAX_BBOX_KM2 = 10000; // TomTom incidentDetails limit
-const mins = (s) => Math.round((s || 0) / 60);
+// ---------------- roads (Bulgaria) ----------------
+// 1) АПИ (Road Infrastructure Agency): official closures, roadworks, weather restrictions, accidents. The JSON feed
+//    behind traffic.api.bg/road-status (public, no key). ~400 entries, region + road + severity + validity window.
+// 2) BGtoll: toll-camera speed feed behind bgtoll.bg/traffic_passes (public, no key, undocumented). ~560 points,
+//    15-min status normal / busy / slowdown / likely_congestion with current vs. usual speed.
+// There is no local drive-time (ETA) source; the model can estimate from distance if asked.
+const API_BG_URL = 'https://traffic.api.bg/EsriBg.RIA.Public.WebApi/api/road-closures/newsletter?lang=bg';
+const BGTOLL_URL = 'https://bgtoll.bg/traffic_passes/?feed=speed';
 
-function bboxOf(points, padDeg = 0.02) {
-  const lats = points.map((p) => p.lat); const lons = points.map((p) => p.lon);
-  return { minLat: Math.min(...lats) - padDeg, maxLat: Math.max(...lats) + padDeg, minLon: Math.min(...lons) - padDeg, maxLon: Math.max(...lons) + padDeg };
+// GeoNames English oblast names -> the Bulgarian region names АПИ uses.
+const REGION_BG = {
+  blagoevgrad: 'Благоевград', burgas: 'Бургас', varna: 'Варна', 'veliko tarnovo': 'Велико Търново', vidin: 'Видин',
+  vratsa: 'Враца', gabrovo: 'Габрово', dobrich: 'Добрич', kardzhali: 'Кърджали', kyustendil: 'Кюстендил', lovech: 'Ловеч',
+  montana: 'Монтана', pazardzhik: 'Пазарджик', pernik: 'Перник', pleven: 'Плевен', plovdiv: 'Пловдив', razgrad: 'Разград',
+  ruse: 'Русе', silistra: 'Силистра', sliven: 'Сливен', smolyan: 'Смолян', 'sofia-capital': 'София (столица)',
+  'sofia capital': 'София (столица)', sofia: 'София', 'stara zagora': 'Стара Загора', targovishte: 'Търговище',
+  haskovo: 'Хасково', shumen: 'Шумен', yambol: 'Ямбол',
+};
+function regionBg(admin1) {
+  const a = String(admin1 || '').toLowerCase().replace(/\s*(province|oblast|region)\s*$/, '').trim();
+  return REGION_BG[a] || Object.entries(REGION_BG).find(([k]) => a.startsWith(k))?.[1] || null;
 }
-function bboxKm2(b) {
-  const midLat = ((b.minLat + b.maxLat) / 2) * Math.PI / 180;
-  return (b.maxLat - b.minLat) * 111 * (b.maxLon - b.minLon) * 111 * Math.cos(midLat);
-}
+
+// Known trips from home: waypoints for the congestion corridor and the regions the road passes through.
+const SOFIA = { lat: 42.6977, lon: 23.3219 };
+const CORRIDORS = {
+  // roads: АПИ road numbers on the usual route (region alone pulls in far-off side roads)
+  bansko: { regions: ['София (столица)', 'София', 'Перник', 'Кюстендил', 'Благоевград'], roads: /^(A-6|A-3L?|I-1|II-19) /,
+    path: [SOFIA, { lat: 42.61, lon: 23.06 }, { lat: 42.27, lon: 23.10 }, { lat: 42.01, lon: 23.09 }, { lat: 41.89, lon: 23.11 }, { lat: 41.88, lon: 23.46 }, { lat: 41.84, lon: 23.49 }] },
+  borovets: { regions: ['София (столица)', 'София'], roads: /^(II-82|III-822) /,
+    path: [SOFIA, { lat: 42.55, lon: 23.45 }, { lat: 42.34, lon: 23.56 }, { lat: 42.27, lon: 23.61 }] },
+  pamporovo: { regions: ['София (столица)', 'София', 'Пазарджик', 'Пловдив', 'Смолян'], roads: /^(A-1|II-86) /,
+    path: [SOFIA, { lat: 42.19, lon: 24.33 }, { lat: 42.14, lon: 24.75 }, { lat: 42.01, lon: 24.87 }, { lat: 41.65, lon: 24.69 }] },
+};
+CORRIDORS.dobrinishte = CORRIDORS.bansko;
+
 function km(a, b) {
-  const x = (b.lon - a.lon) * 111 * Math.cos(((a.lat + b.lat) / 2) * Math.PI / 180);
-  const y = (b.lat - a.lat) * 111;
-  return Math.hypot(x, y);
+  const x = (b.lon - a.lon) * 111.32 * Math.cos(((a.lat + b.lat) / 2) * Math.PI / 180);
+  return Math.hypot(x, (b.lat - a.lat) * 110.57);
 }
-function firstCoord(geom) {
-  if (!geom || !geom.coordinates) return null;
-  const c = geom.type === 'Point' ? geom.coordinates : geom.coordinates[0];
-  return c ? { lon: c[0], lat: c[1] } : null;
+function kmToSegment(p, a, b) {           // flat-earth projection; fine at country scale
+  const k = Math.cos(a.lat * Math.PI / 180);
+  const ax = a.lon * k, ay = a.lat, bx = b.lon * k, by = b.lat, px = p.lon * k, py = p.lat;
+  const dx = bx - ax, dy = by - ay; const L = dx * dx + dy * dy;
+  const t = L ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / L)) : 0;
+  return km(p, { lat: (ay + t * dy), lon: (ax + t * dx) / k });
+}
+const nearPath = (p, path, maxKm) => path.slice(1).some((b, i) => kmToSegment(p, path[i], b) <= maxKm);
+
+// "11.12.2026 17:00" -> epoch ms (Sofia local time; DST offset approximated by month)
+function parseBgDate(s) {
+  const m = /^(\d{2})\.(\d{2})\.(\d{4})(?: (\d{2}):(\d{2}))?/.exec(String(s || '').trim());
+  if (!m) return null;
+  const month = Number(m[2]); const off = month >= 4 && month <= 10 ? 3 : 2;
+  return Date.UTC(+m[3], month - 1, +m[1], (+m[4] || 0) - off, +m[5] || 0);
 }
 
-async function incidents(key, bbox, nearPoints) {
-  const b = `${bbox.minLon.toFixed(4)},${bbox.minLat.toFixed(4)},${bbox.maxLon.toFixed(4)},${bbox.maxLat.toFixed(4)}`;
-  const j = await getJson(`${TOMTOM}/traffic/services/5/incidentDetails?key=${key}&bbox=${b}` +
-    `&fields=${encodeURIComponent(INCIDENT_FIELDS)}&language=en-GB&timeValidityFilter=present`, 'tomtom-incidents');
-  let list = (j.incidents || []).map((i) => ({ ...i.properties, at: firstCoord(i.geometry) }));
-  if (nearPoints) list = list.filter((i) => i.at && nearPoints.some((p) => km(p, i.at) < 0.5));   // on the route only
-  const rank = (i) => ({ 4: 4, 3: 3, 2: 2, 1: 1 }[i.magnitudeOfDelay] || 0);   // closures first, then major..minor
-  list.sort((a, b2) => rank(b2) - rank(a) || (b2.delay || 0) - (a.delay || 0));
-  return list.slice(0, 6).map((i) => {
-    const what = (i.events || []).map((e) => e.description).filter(Boolean).join(', ') || 'incident';
-    const road = i.roadNumbers && i.roadNumbers.length ? ` on ${i.roadNumbers.join('/')}` : '';
-    const where = i.from || i.to ? ` from ${i.from || '?'} to ${i.to || '?'}` : '';
-    return `- ${what}${road}${where} (${DELAY_WORD[i.magnitudeOfDelay] || 'delay'}${i.delay ? `, +${mins(i.delay)} min` : ''})`;
+const TYPE_SCORE = { fullRoadClosure: 5, laneClosures: 3, carriagewayClosures: 3, singleLaneNarrowing: 2, noClosure: 0 };
+const REASON_SCORE = { accident: 3, obstruction: 2, weather: 3, visibility: 2, roadSurfaceCondition: 1 };
+const SEV_SCORE = { highest: 3, high: 2, normal: 1 };
+
+function apiRelevant(items, regions, now = Date.now(), roads = null) {
+  const inRegion = (x) => String(x.region || '').split(',').some((r) => regions.includes(r.trim()));
+  return items.filter((x) => {
+    if (!inRegion(x)) return false;
+    if (roads && !roads.test(`${(x.road && x.road.title) || ''} `)) return false;
+    const start = parseBgDate(x.startDate); const end = parseBgDate(x.endDate);
+    if (end && end < now) return false;
+    if (x.validityStatusCode === 'upcoming' && !(start && start - now < 48 * 3600e3)) return false;
+    if (x.validityStatusCode !== 'active' && x.validityStatusCode !== 'upcoming') return false;
+    // "no closure" maintenance notices are noise for a driver; keep only warnings (weather, fog, accidents)
+    if (x.closureTypeCode === 'noClosure' && !REASON_SCORE[x.closureReasonCode]) return false;
+    return true;
+  }).map((x) => {
+    const roadTitle = (x.road && x.road.title) || x.roadId || '';
+    const major = /^(A-|I-)/.test(roadTitle) ? 1 : 0;
+    const score = (TYPE_SCORE[x.closureTypeCode] ?? 1) + (REASON_SCORE[x.closureReasonCode] || 0) + (SEV_SCORE[x.severityCode] || 0) + major
+      + (x.closureSource === 'reversibleLane' ? 1 : 0);
+    return { x, score, roadTitle };
+  }).sort((a, b) => b.score - a.score || (b.x.lastEditedEpoch || 0) - (a.x.lastEditedEpoch || 0));
+}
+
+function formatApi(rel, max = 8) {
+  return rel.slice(0, max).map(({ x, roadTitle }) => {
+    let text = String(x.title || '').replace(/^[^:]{1,40}:\s*/, '').replace(/\.$/, '');
+    // reversible-lane notices carry the schedule only in the description
+    if (x.description && (x.closureSource === 'reversibleLane' || text.length < 30)) text = `${text}: ${String(x.description).slice(0, 260)}`;
+    const bits = [x.closureType, x.closureReason].filter(Boolean).join(', ');
+    const when = x.validityStatusCode === 'upcoming' ? `starts ${x.startDate}` : (x.endDate && !x.endDate.startsWith('31.12.9999') ? `until ${x.endDate}` : 'no end date');
+    return `- ${roadTitle.replace(/ Автомагистрала /, ' ')}: ${text}${bits ? ` [${bits}]` : ''} (${when}; updated ${x.lastEditedDate})`;
   });
 }
 
-async function getTraffic({ destination, origin, area } = {}) {
-  const key = await getSecret('TOMTOM_API_KEY');
-  if (!key) return 'Live traffic is not set up yet (no TomTom API key). Say so briefly; you may use web_search for road news instead.';
-
-  if (!destination) {
-    const loc = await geocode(area || HOME_PLACE);
-    const pad = 0.2;   // ~ 30 x 45 km around the place
-    const bbox = { minLat: loc.lat - pad, maxLat: loc.lat + pad, minLon: loc.lon - pad * 1.3, maxLon: loc.lon + pad * 1.3 };
-    return cached(`tf:area:${loc.lat},${loc.lon}`, 5 * 60e3, async () => {
-      const list = await incidents(key, bbox, null);
-      return `Traffic incidents around ${loc.name} now (TomTom):\n${list.length ? list.join('\n') : '- none reported'}`;
-    });
+const STATUS_RANK = { likely_congestion: 3, slowdown: 2, busy: 1 };
+function bgtollRelevant(feed, keep) {
+  const pts = Object.values((feed && feed.points) || {}).filter((p) => p.fresh !== false && keep(p));
+  const counts = pts.reduce((m, p) => ({ ...m, [p.status]: (m[p.status] || 0) + 1 }), {});
+  const flagged = pts.filter((p) => STATUS_RANK[p.status] >= 2 || (p.status === 'busy' && p.speed_ratio && p.speed_ratio < 0.85))
+    .sort((a, b) => (STATUS_RANK[b.status] || 0) - (STATUS_RANK[a.status] || 0) || (a.speed_ratio || 1) - (b.speed_ratio || 1));
+  return { pts, counts, flagged };
+}
+function formatBgtoll({ pts, counts, flagged }, ageMin) {
+  if (!pts.length) return ['- no toll-camera points on this stretch'];
+  const c = ['normal', 'busy', 'slowdown', 'likely_congestion'].filter((k) => counts[k]).map((k) => `${counts[k]} ${k.replace('_', ' ')}`).join(', ');
+  const lines = [`- ${pts.length} camera points: ${c || 'no reliable reading'} (data ${Math.round(ageMin || 0)} min old)`];
+  for (const p of flagged.slice(0, 5)) {
+    lines.push(`- ${p.status.replace('_', ' ')} at ${p.nameENG || p.name} (one direction): ${Math.round(p.current_speed_kmh)} km/h vs usual ${Math.round(p.expected_speed_kmh)} km/h`);
   }
+  return lines;
+}
 
-  const [from, to] = await Promise.all([geocode(origin || HOME_PLACE), geocode(destination)]);
-  return cached(`tf:route:${from.lat},${from.lon}:${to.lat},${to.lon}`, 5 * 60e3, async () => {
-    const j = await getJson(`${TOMTOM}/routing/1/calculateRoute/${from.lat},${from.lon}:${to.lat},${to.lon}/json?key=${key}` +
-      '&traffic=true&travelMode=car&computeTravelTimeFor=all&sectionType=traffic&language=en-GB', 'tomtom-route');
-    const route = j.routes && j.routes[0];
-    if (!route) return `No route found from ${from.name} to ${to.name}.`;
-    const s = route.summary;
-    const lines = [`Drive ${from.name} -> ${to.name} now (TomTom, live traffic):`,
-      `- ${Math.round(s.lengthInMeters / 1000)} km, ${mins(s.travelTimeInSeconds)} min with traffic` +
-      `${s.noTrafficTravelTimeInSeconds ? ` (${mins(s.noTrafficTravelTimeInSeconds)} min without)` : ''}, traffic delay ${mins(s.trafficDelayInSeconds)} min`];
-    const sections = (route.sections || []).filter((x) => x.sectionType === 'TRAFFIC');
-    const counts = sections.reduce((m, x) => ({ ...m, [x.simpleCategory]: (m[x.simpleCategory] || 0) + 1 }), {});
-    if (sections.length) lines.push(`- on the route: ${Object.entries(counts).map(([k, v]) => `${v} ${k.toLowerCase().replace('_', ' ')}`).join(', ')}`);
-
-    // Named incidents along the route (one extra call), only when the area fits TomTom's bbox limit.
-    const pts = (route.legs || []).flatMap((l) => l.points || []).map((p) => ({ lat: p.latitude, lon: p.longitude }));
-    if (sections.length && pts.length) {
-      const bbox = bboxOf(pts);
-      if (bboxKm2(bbox) <= MAX_BBOX_KM2) {
-        const step = Math.max(1, Math.floor(pts.length / 400));
-        const near = pts.filter((_, i) => i % step === 0);
-        try { lines.push(...await incidents(key, bbox, near)); } catch (e) { console.warn(`[traffic] incidents: ${e.message}`); }
-      }
-    }
+const short = (p) => String(p.name).split(",")[0];
+async function getRoadInfo({ destination, area, origin } = {}) {
+  const dest = destination ? await geocode(destination) : null;
+  const key = dest ? Object.keys(CORRIDORS).find((k) => findResort(destination) === RESORTS[k] || String(destination).toLowerCase().includes(k)) : null;
+  const home = await geocode(origin || HOME_PLACE);
+  let regions; let keep; let label; let roads = null;
+  if (dest && key && !origin) {
+    ({ regions, roads } = CORRIDORS[key]);
+    const { path } = CORRIDORS[key];
+    keep = (p) => nearPath(p, path, 6);
+    label = `${short(home)} -> ${short(dest)}`;
+  } else if (dest) {
+    regions = [...new Set([regionBg(home.admin1) || 'София (столица)', 'София', regionBg(dest.admin1)].filter(Boolean))];
+    keep = (p) => nearPath(p, [home, dest], 12);
+    label = `${short(home)} -> ${short(dest)} (straight-line corridor, approximate)`;
+  } else {
+    const loc = area ? await geocode(area) : home;
+    regions = [...new Set([regionBg(loc.admin1) || (loc === home ? 'София (столица)' : null), loc === home ? 'София' : null].filter(Boolean))];
+    keep = (p) => km(p, loc) <= 25;
+    label = `around ${short(loc)}`;
+  }
+  const cacheKey = `road:${label}:${regions.join('|')}`;
+  return cached(cacheKey, 5 * 60e3, async () => {
+    const [api, toll] = await Promise.allSettled([
+      memCached('api.bg', 10 * 60e3, () => getJson(API_BG_URL, 'api.bg')),
+      memCached('bgtoll', 5 * 60e3, () => getJson(BGTOLL_URL, 'bgtoll')),
+    ]);
+    const lines = [`Roads ${label} (regions: ${regions.join(', ')})`];
+    lines.push('Official restrictions (АПИ, Bulgarian text; translate when speaking):');
+    if (api.status === 'fulfilled' && Array.isArray(api.value)) {
+      const rel = apiRelevant(api.value, regions, Date.now(), roads);
+      lines.push(...(rel.length ? formatApi(rel) : ['- none in these regions']));
+    } else lines.push('- unavailable right now');
+    lines.push('Live congestion (BGtoll toll cameras, updated every 15 min):');
+    if (toll.status === 'fulfilled' && toll.value && toll.value.points) {
+      lines.push(...formatBgtoll(bgtollRelevant(toll.value, keep), toll.value.source_age_minutes));
+    } else lines.push('- unavailable right now');
+    if (api.status !== 'fulfilled' && toll.status !== 'fulfilled') throw new Error('both road sources failed');
+    lines.push('No drive-time source: do not quote a drive time with traffic.');
     return lines.join('\n');
+  }).catch((e) => {
+    console.warn(`[road] ${e.message}`);
+    return 'Road information is unavailable right now (АПИ and BGtoll did not answer). Say so; do not guess.';
   });
 }
 
-module.exports = { getWeather, getTraffic, geocode, findResort, cached, RESORTS, _internal: { bboxKm2, km, summarizeLocation, forecastUrl } };
+// ---------------- ski reports ----------------
+// banskoski.com: the official Bansko lift/slope status (icons open.png / close.png), snow cover, news ticker.
+// skiresort.com: snow depth, lifts and slopes open, resort status and the report date for every resort.
+const SKI_PAGES = {
+  bansko: { official: 'https://banskoski.com/en/page/lifts-and-ski-slopes', skiresort: 'https://www.skiresort.com/en/ski-resort/bansko/snow-report/' },
+  borovets: { skiresort: 'https://www.skiresort.com/en/ski-resort/borovets/snow-report/' },
+  pamporovo: { skiresort: 'https://www.skiresort.com/en/ski-resort/pamporovo/snow-report/' },
+  dobrinishte: { skiresort: 'https://www.skiresort.com/en/ski-resort/dobrinishte/' },
+};
+const decode = (s) => String(s || '').replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/\s+/g, ' ').trim();
+
+function parseSkiresort(html) {
+  const f = (name) => {
+    const m = new RegExp(`data-live-field="${name}"[^>]*>([^<]*)<`).exec(html);
+    return m ? decode(m[1]) : '';
+  };
+  return {
+    status: f('statusLabel'), note: f('statusNote'), updated: f('snowreportChangeDateLabel'),
+    snowTop: f('snowTop'), snowBase: f('snowBase'), quality: f('snowreportSnowquality'), lastSnow: f('snowreportLastsnowLabel'),
+    lifts: f('liftLabel'), slopes: f('slopeLabel'), seasonStart: f('seasonStartLabel'), seasonEnd: f('seasonEndLabel'),
+  };
+}
+
+function parseBanskoski(html) {
+  const row = /<span class="title">([^<]+)<\/span>\s*<span class="status">\s*<img[^>]*src="[^"]*\/(open|close)[^"\/]*\.png"/gi;
+  const split = html.search(/<h3>\s*Ski slopes\s*<\/h3>/i);
+  const lifts = []; const slopes = [];
+  for (const m of html.matchAll(row)) (split >= 0 && m.index > split ? slopes : lifts).push({ name: decode(m[1]), open: m[2].toLowerCase() === 'open' });
+  const snow = [...html.matchAll(/<div class="title">\s*([^<]+?)\s*<\/div>\s*<div class="snow-cover">\s*<span>(\d+)<\/span>/g)].map((m) => `${decode(m[1])} ${m[2]} cm`);
+  const news = (/<div class="marquee">[\s\S]*?<p>([\s\S]*?)<\/p>/.exec(html) || [])[1];
+  return { lifts, slopes, snow, news: news ? decode(news.replace(/<[^>]+>/g, '')) : '' };
+}
+
+async function getSkiReport({ resort } = {}) {
+  const r = findResort(resort);
+  const key = r && Object.keys(RESORTS).find((k) => RESORTS[k] === r);
+  const pages = key && SKI_PAGES[key];
+  if (!pages) return `No snow report source for "${resort}". Supported: Bansko, Borovets, Pamporovo, Dobrinishte. Use web_search instead.`;
+  return cached(`ski:${key}`, 30 * 60e3, async () => {
+    const [off, sr] = await Promise.allSettled([
+      pages.official ? getText(pages.official, `ski-official-${key}`) : Promise.resolve(null),
+      getText(pages.skiresort, `skiresort-${key}`),
+    ]);
+    const lines = [`${r.name} ski report:`];
+    if (sr.status === 'fulfilled') {
+      const s = parseSkiresort(sr.value);
+      lines.push(`- skiresort.com report dated ${s.updated || 'unknown'}: ${s.status || 'status unknown'}${s.note ? ` (${s.note})` : ''}`);
+      if (s.lifts || s.slopes) lines.push(`- open: ${[s.lifts, s.slopes].filter(Boolean).join(', ')}`);
+      if (s.snowTop || s.snowBase) lines.push(`- snow depth: ${s.snowTop || '?'} cm top, ${s.snowBase || '?'} cm base${s.quality && s.quality !== '-' ? `, ${s.quality.toLowerCase()}` : ''}${s.lastSnow && s.lastSnow !== '-' ? `, last snowfall ${s.lastSnow}` : ''}`);
+      if (s.seasonStart) lines.push(`- season: ${s.seasonStart} to ${s.seasonEnd || '?'}`);
+    } else lines.push('- skiresort.com report unavailable right now');
+    if (off.status === 'fulfilled' && off.value) {
+      const b = parseBanskoski(off.value);
+      if (b.lifts.length) {
+        const open = (xs) => xs.filter((x) => x.open).map((x) => x.name);
+        lines.push(`- official banskoski.com (live): lifts open ${open(b.lifts).length} of ${b.lifts.length}: ${open(b.lifts).join(', ') || 'none'}`);
+        lines.push(`- slopes open ${open(b.slopes).length} of ${b.slopes.length}: ${open(b.slopes).join(', ') || 'none'}`);
+      }
+      if (b.snow.length) lines.push(`- official snow cover: ${b.snow.join(', ')}`);
+      if (b.news) lines.push(`- resort notice: ${b.news.slice(0, 300)}`);
+    } else if (pages.official) lines.push('- official banskoski.com status unavailable right now');
+    if (sr.status !== 'fulfilled' && !(off.status === 'fulfilled' && off.value)) throw new Error('all ski sources failed');
+    return lines.join('\n');
+  }).catch((e) => {
+    console.warn(`[ski] ${e.message}`);
+    return `The ${r.name} snow report sites did not answer. Use web_search for a recent report.`;
+  });
+}
+
+module.exports = {
+  getWeather, getRoadInfo, getSkiReport, geocode, findResort, cached, RESORTS,
+  _internal: { summarizeLocation, forecastUrl, km, kmToSegment, nearPath, parseBgDate, apiRelevant, formatApi, bgtollRelevant, formatBgtoll, parseSkiresort, parseBanskoski, regionBg, CORRIDORS },
+};
