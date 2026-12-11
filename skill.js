@@ -16,6 +16,12 @@ const WAIT_REPROMPT = 'Say okay when you are ready for the answer.';
 const userIdOf = (h) => Alexa.getUserId(h.requestEnvelope);
 const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+// Spoken text -> SSML-safe text with pronunciation fixes. Alexa reads the adjective "live" (live webcams,
+// live traffic) like the verb ("liv"), so force "laɪv" when a typical noun follows.
+const LIVE_ADJ = /\blive(?=\s+(?:web\s?cams?|cams?|cameras?|reports?|traffic|updates?|streams?|feeds?|scores?|coverage|data|maps?|music|shows?|broadcasts?|results?|views?|pictures?|status|conditions|tracking|info|information|news|sports?|games?|matches|events?|concerts?|chat)\b)/gi;
+const toSsml = (t) => esc(t).replace(LIVE_ADJ, (w) => `<phoneme alphabet="ipa" ph="laɪv">${w}</phoneme>`);
+const LAUNCH_RE = /^(open|start|launch|ask)\s+(the\s+)?home agent$/i;
+
 function aplSupported(h) {
   const ifs = Alexa.getSupportedInterfaces(h.requestEnvelope);
   return !!(ifs && ifs['Alexa.Presentation.APL']);
@@ -100,7 +106,7 @@ function stepScreen(h, builder, w) {
 
 // mic closed, step stays on screen; "Alexa, next" works while the card is up, the one-shot phrase works anytime
 function stepResponse(h, w, speech) {
-  return stepScreen(h, h.responseBuilder, w).speak(esc(speech)).getResponse();
+  return stepScreen(h, h.responseBuilder, w).speak(toSsml(speech)).getResponse();
 }
 
 async function loadWalk(uid) {
@@ -113,7 +119,7 @@ async function respond(h, question, answer) {
     const w = await loadWalk(userIdOf(h));
     if (w) return stepResponse(h, w, answer.speech);
   }
-  const rb = withScreen(h, h.responseBuilder, question, answer).speak(esc(answer.speech));
+  const rb = withScreen(h, h.responseBuilder, question, answer).speak(toSsml(answer.speech));
   if (answer.end) return rb.withShouldEndSession(true).getResponse();
   return rb.reprompt('Anything else?').getResponse();
 }
@@ -171,6 +177,8 @@ const ChatHandler = {
     const q = Alexa.getSlotValue(h.requestEnvelope, 'query');
     if (!q) return h.responseBuilder.speak('Sorry, I did not catch that.').reprompt('Say it again?').getResponse();
 
+    // "open home agent" said inside an open session arrives here; greet instead of a 5 s agent run
+    if (LAUNCH_RE.test(q.trim())) return LaunchHandler.handle(h);
     const uid = userIdOf(h);
     const job = await pendingJob(uid);
     if (job && (q.trim().split(/\s+/).length <= 4 || RESULT_RE.test(q))) return deliverPending(h, uid, job);

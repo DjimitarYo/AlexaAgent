@@ -51,10 +51,6 @@
           "samples": []
         },
         {
-          "name": "AMAZON.FallbackIntent",
-          "samples": []
-        },
-        {
           "name": "AMAZON.NextIntent",
           "samples": [
             "next step",
@@ -244,6 +240,91 @@
             {
               "name": {
                 "value": "compare these two options"
+              }
+            },
+            {
+              "name": {
+                "value": "how is the road getting there"
+              }
+            },
+            {
+              "name": {
+                "value": "how is the road to bansko"
+              }
+            },
+            {
+              "name": {
+                "value": "is there traffic on the way to the mountain"
+              }
+            },
+            {
+              "name": {
+                "value": "how long does it take to drive to borovets"
+              }
+            },
+            {
+              "name": {
+                "value": "are the roads open"
+              }
+            },
+            {
+              "name": {
+                "value": "is it snowing in bansko right now"
+              }
+            },
+            {
+              "name": {
+                "value": "which runs are open"
+              }
+            },
+            {
+              "name": {
+                "value": "can you get a more recent report"
+              }
+            },
+            {
+              "name": {
+                "value": "what about tomorrow"
+              }
+            },
+            {
+              "name": {
+                "value": "and the day after"
+              }
+            },
+            {
+              "name": {
+                "value": "how much is a lift pass"
+              }
+            },
+            {
+              "name": {
+                "value": "where is the nearest pharmacy"
+              }
+            },
+            {
+              "name": {
+                "value": "is the store still open"
+              }
+            },
+            {
+              "name": {
+                "value": "why is the sky blue"
+              }
+            },
+            {
+              "name": {
+                "value": "who won the match last night"
+              }
+            },
+            {
+              "name": {
+                "value": "how do I get there"
+              }
+            },
+            {
+              "name": {
+                "value": "what do you think"
               }
             }
           ]
