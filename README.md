@@ -88,6 +88,15 @@ Update later: edit code or automations.json, then `sam build && sam deploy`.
 - Conversation continues across sessions for 6 hours (history stored per user).
 - Web search (Claude's built-in tool, max 3 searches per answer, localised to Bulgaria).
 - The agent only offers actions it has tools for.
+
+## v3: data tools and cost guards
+- get_weather: Open-Meteo forecast (free, no key). Ski resorts get base and top-of-mountain weather, freezing level and new snow.
+- get_traffic: TomTom live traffic (free tier, key in SSM `/home-agent/tomtom-api-key`). Drive time with traffic, delay and
+  incidents on the route, or incidents around a place. Off until the key exists.
+- web_fetch: Claude reads the resort's snow report page (allowlisted ski sites only, max 2 pages per answer).
+- Weather and traffic answers are cached (30 min / 5 min) in DataTable under the pseudo-user `_cache`.
+- Cost guards: max 6 tool calls per question, `[cost]` log line per answer, daily total in DataTable (`_usage`), and a soft
+  daily budget (DailyBudgetUsd, default $3): above it the agent uses Haiku without web tools until midnight.
 Update an existing deployment: upload the new zip to CloudShell, then
   unzip -o alexa-agent.zip && cd alexa-agent && sam build && sam deploy
 (-o overwrites the code but keeps samconfig.toml, so your Skill ID, key and userId are reused.)

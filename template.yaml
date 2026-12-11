@@ -11,6 +11,15 @@ Parameters:
     Default: /home-agent/anthropic-api-key
     AllowedPattern: '^/.+'
     Description: Name of the SSM SecureString holding the Anthropic API key (create it before deploying, see RUNBOOK)
+  TomTomApiKeyParam:
+    Type: String
+    Default: /home-agent/tomtom-api-key
+    AllowedPattern: '^/.+'
+    Description: Name of the SSM SecureString holding the TomTom API key (optional; traffic is off until it exists)
+  DailyBudgetUsd:
+    Type: String
+    Default: '3'
+    Description: Soft daily Claude spend limit in USD; above it the agent uses Haiku without web search until midnight
   AllowedUserIds:
     Type: String
     Default: ''
@@ -62,6 +71,9 @@ Resources:
           SEARCH_CITY: Sofia
           ALEXA_SKILL_ID: !Ref AlexaSkillId
           ANTHROPIC_API_KEY_PARAM: !Ref AnthropicApiKeyParam
+          TOMTOM_API_KEY_PARAM: !Ref TomTomApiKeyParam
+          DAILY_BUDGET_USD: !Ref DailyBudgetUsd
+          HOME_PLACE: Sofia
           ALLOWED_USER_IDS: !Ref AllowedUserIds
           CLAUDE_MODEL: !Ref ClaudeModel
           TZ_NAME: Europe/Sofia
@@ -72,7 +84,9 @@ Resources:
         - Statement:
             - Effect: Allow
               Action: ssm:GetParameter
-              Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${AnthropicApiKeyParam}'
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${AnthropicApiKeyParam}'
+                - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TomTomApiKeyParam}'
             - Effect: Allow                 # decrypt the SecureString (aws/ssm key), only when called through SSM
               Action: kms:Decrypt
               Resource: '*'

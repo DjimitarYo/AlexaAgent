@@ -3,6 +3,8 @@ const fs = require('fs');
 const path = require('path');
 const Anthropic = require('@anthropic-ai/sdk');
 const { data } = require('./data');
+const { getWeather, getTraffic } = require('./enrich');
+const { callCost, spentToday, addSpend, DAILY_BUDGET_USD } = require('./cost');
 
 // API key: ANTHROPIC_API_KEY env var (Docker/local), or on Lambda an SSM SecureString named by
 // ANTHROPIC_API_KEY_PARAM. Fetched once per container on the first Claude call (worker only, so the
@@ -30,6 +32,7 @@ const SMART_EFFORT = process.env.CLAUDE_EFFORT || 'medium';
 const FAST_EFFORT = process.env.CLAUDE_FAST_EFFORT || 'low';
 const TZ = process.env.TZ_NAME || 'Europe/Sofia';
 const MAX_ROUNDS = 8;
+const MAX_TOOL_CALLS = 6;              // client tool calls per question; beyond this the model must answer
 const HISTORY_TURNS = 20;              // messages kept (10 exchanges)
 const HISTORY_FRESH_MS = 6 * 3600e3;   // after 6 h of silence the conversation starts fresh (memory facts stay)
 
@@ -52,6 +55,39 @@ const tools = [
       city: process.env.SEARCH_CITY || 'Sofia',
       timezone: TZ,
       ...(process.env.SEARCH_COUNTRY ? { country: process.env.SEARCH_COUNTRY } : {}),
+    },
+  },
+  {
+    // Reads a page whose URL is already in the conversation (the ski report links in the system prompt,
+    // or search results). Locked to snow-report sites, so it can't wander the web. No fee beyond page tokens.
+    type: 'web_fetch_20250910',
+    name: 'web_fetch',
+    max_uses: 2,
+    max_content_tokens: 8000,
+    allowed_domains: ['skiresort.com', 'skiresort.info', 'onthesnow.co.uk', 'snow-forecast.com', 'banskoski.com'],
+  },
+  {
+    name: 'get_weather',
+    description: 'Weather now and daily forecast from Open-Meteo (structured model data, fast and free). Use it for ALL weather questions instead of web_search. For ski resorts (Bansko, Borovets, Pamporovo, Vitosha, Dobrinishte) it returns base and top-of-mountain conditions, freezing level and new snow.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        place: { type: 'string', description: 'Town, resort or region, e.g. "Sofia", "Bansko", "Plovdiv". Default: home (Sofia).' },
+        days: { type: 'integer', description: 'Forecast days, 1-7. Default 3.' },
+        elevation: { type: 'number', description: 'Optional height in metres for a mountain point (not needed for the listed resorts).' },
+      },
+    },
+  },
+  {
+    name: 'get_traffic',
+    description: 'Live road traffic from TomTom. With destination: drive time now vs. without traffic, delay, and incidents on the route (jams, roadworks, closures). Without destination: current incidents around a place (default home, Sofia). Use it for any "how is the road / traffic / how long to drive" question.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        destination: { type: 'string', description: 'Where the user is driving to, e.g. "Bansko".' },
+        origin: { type: 'string', description: 'Start point. Default: home (Sofia).' },
+        area: { type: 'string', description: 'Place to list incidents around, when there is no destination.' },
+      },
     },
   },
   {
@@ -112,11 +148,20 @@ if (Object.keys(automations).length) {
 }
 
 const norm = (s) => s.trim().toLowerCase();
+// Over the daily budget the agent keeps the free tools (weather, traffic, lists) but loses the paid web tools.
+const WEB_TOOLS = new Set(['web_search', 'web_fetch']);
+const budgetTools = tools.filter((t) => !WEB_TOOLS.has(t.name));
 
 async function runTool(userId, name, input) {
   switch (name) {
     case 'get_current_time':
       return new Date().toLocaleString('en-GB', { timeZone: TZ, dateStyle: 'full', timeStyle: 'short' });
+
+    case 'get_weather':
+      return getWeather(input);
+
+    case 'get_traffic':
+      return getTraffic(input);
 
     case 'start_walkthrough': {
       const steps = (input.steps || []).map((x) => String(x).trim()).filter(Boolean);
@@ -187,13 +232,19 @@ HOW TO TALK
 - Write speech the way a person would say it: "minus ten degrees", not "-10°C"; "about thirty centimeters", not "30 cm"; "the resort's website", not "skiresort.com". No URLs, domain names, abbreviations or brackets. Name at most one source, only when it matters. Usually 1 to 4 sentences. Give the gist out loud and put the details on the screen.
 - Answer and stop. Don't end with a question or an offer by default. Add one short offer only when the next step is obvious and clearly useful (e.g. adding recipe ingredients to the shopping list).
 - When the user asks for something, or says yes to something you offered, do it right away in this same turn: search, then answer. Never ask permission to search, and don't ask for details you can reasonably assume (the user lives near Sofia, Bulgaria).
-- Never make up numbers (temperatures, prices, snow depth, times, scores). Get them from web_search in this turn, or say you couldn't find them.
+- Never make up numbers (temperatures, prices, snow depth, times, scores). Get them from a tool in this turn, or say you couldn't find them.
 - If sources are thin or disagree, give your best answer with one light caveat. Don't list which sources were stale.
 - Your earlier answers in this conversation were based on the tools you used at the time (tool details are not kept; answers marked [searched] came from web_search). Stand by them. Never announce a correction, never say "I need to correct myself", and never say an earlier answer wasn't backed by a search. If new results differ, just give the current figure naturally.
 - If the user says goodbye or is clearly done, say a short goodbye and add <end/>.
 
 WHAT YOU CAN DO (and ONLY this)
-- web_search for anything current or factual you are not sure about (news, prices, opening hours, weather, sports, recipes).
+- get_weather for any weather or forecast question (never web_search for weather).
+- get_traffic for traffic, road conditions on a drive, and drive times.
+- Ski conditions (open lifts and runs, reported snow): web_fetch the resort's snow report page below and say how recent the report is; add get_weather for the mountain forecast.
+  Bansko: https://www.skiresort.com/en/ski-resort/bansko/snow-report/
+  Borovets: https://www.skiresort.com/en/ski-resort/borovets/snow-report/
+  All open resorts in Bulgaria: https://www.snow-forecast.com/countries/Bulgaria/resorts/open
+- web_search for anything else current or factual you are not sure about (news, prices, opening hours, road closures and passes, sports, recipes). Use as few searches as you need; one good search is usually enough.
 - shopping_list: your own shopping list for the user. Use it whenever they want to add, remove or hear items.
 - memory: remember durable facts and preferences the user tells you, and use them.
 - start_walkthrough: guide the user step by step (cooking, how-tos). Use it when they say "step by step", "walk me through", "guide me". The user then says "next", "previous" or "repeat" whenever they are ready, which the device handles without you.
@@ -214,13 +265,14 @@ Recipes: say the name, cooking time and one tip out loud; full ingredients and s
 const STABLE_SYSTEM = stableSystemPrompt(); // automations.json is read once at cold start
 
 // Volatile part: goes AFTER the cache breakpoint, so changing it never invalidates the cached prefix.
-function dynamicSystemPrompt(facts, shoppingCount) {
+function dynamicSystemPrompt(facts, shoppingCount, overBudget) {
   const now = new Date().toLocaleString('en-GB', { timeZone: TZ, dateStyle: 'full', timeStyle: 'short' });
   return `Current time: ${now} (${TZ}).
 
 WHAT YOU KNOW ABOUT THE USER
 ${facts.length ? facts.map((f) => `- ${f}`).join('\n') : '- Nothing yet.'}
-Shopping list currently has ${shoppingCount} item(s).`;
+Shopping list currently has ${shoppingCount} item(s).${overBudget ? `
+TODAY'S SPENDING LIMIT IS REACHED: web search and web fetch are off until tomorrow. Weather, traffic and lists still work. If the user needs a web search, say briefly that it's paused for today.` : ''}`;
 }
 
 // ---------------- model routing ----------------
@@ -229,7 +281,7 @@ Shopping list currently has ${shoppingCount} item(s).`;
 // GUESS: keyword rules tuned for how I expect the skill to be used. No extra model call (that would cost latency).
 // Order matters: anything that smells like search/reasoning goes to the smart model, even if it also
 // mentions the list or the time ("what time does Lidl close" -> smart). Unknown -> smart (safe default).
-const SMART_RE = /\b(weather|forecast|rain|news|price|prices|cost|costs|cheap|open|opens|close|closes|closing|hours|recipe|recipes|cook|bake|ingredients? for|how (do|does|to|long|much|many|can|should)|why|explain|compare|difference|best|recommend|suggest|plan|idea|ideas|step by step|walk me through|guide me|search|look up|find|latest|score|match|translate|who (is|was|won)|when (is|was|does)|where)\b/i;
+const SMART_RE = /\b(weather|forecast|rain|snow|ski|lifts?|traffic|road|roads|drive|driving|news|price|prices|cost|costs|cheap|open|opens|close|closes|closing|hours|recipe|recipes|cook|bake|ingredients? for|how (do|does|to|long|much|many|can|should)|why|explain|compare|difference|best|recommend|suggest|plan|idea|ideas|step by step|walk me through|guide me|search|look up|find|latest|score|match|translate|who (is|was|won)|when (is|was|does)|where)\b/i;
 const FAST_RE = /\b(shopping|list|add|remove|delete|put|take off|remember|forget|what do you (know|remember)|what time is it|time is it|what('s| is) the (time|date)|today'?s date|what day|turn (on|off)|switch (on|off))\b/i;
 const FAST_MAX_WORDS = 14;
 
@@ -255,11 +307,14 @@ function parseAnswer(raw) {
 
 // ---------------- main ----------------
 async function runAgent(userId, userText) {
-  const [hist, facts, shopping] = await Promise.all([
-    data.get(userId, 'history'), data.get(userId, 'memory'), data.get(userId, 'shopping'),
+  const [hist, facts, shopping, spent] = await Promise.all([
+    data.get(userId, 'history'), data.get(userId, 'memory'), data.get(userId, 'shopping'), spentToday(),
   ]);
   const history = hist && Date.now() - hist.at < HISTORY_FRESH_MS ? hist.turns : [];
-  const route = pickRoute(userText, history);
+  const overBudget = spent >= DAILY_BUDGET_USD;
+  const route = overBudget ? 'fast' : pickRoute(userText, history);
+  const turnTools = overBudget ? budgetTools : tools;
+  if (overBudget) console.log(`[cost] over daily budget: spent=$${spent.toFixed(3)} budget=$${DAILY_BUDGET_USD}`);
   const model = route === 'fast' ? FAST_MODEL : MODEL;
   const effort = route === 'fast' ? FAST_EFFORT : SMART_EFFORT;
   // Cache order is tools -> system -> messages. Breakpoint 1 (1 h TTL) covers tools + stable system;
@@ -267,7 +322,7 @@ async function runAgent(userId, userText) {
   // Caches are per model: Haiku and Sonnet each keep their own copy.
   const system = [
     { type: 'text', text: STABLE_SYSTEM, cache_control: { type: 'ephemeral', ttl: '1h' } },
-    { type: 'text', text: dynamicSystemPrompt(facts || [], (shopping || []).length) },
+    { type: 'text', text: dynamicSystemPrompt(facts || [], (shopping || []).length, overBudget) },
   ];
   const messages = [...history, { role: 'user', content: userText }];
   const t0 = Date.now();
@@ -276,17 +331,21 @@ async function runAgent(userId, userText) {
   let raw = '';
   let walkthrough = false;
   let searched = false;
+  let toolCalls = 0;
+  const turnCost = { usd: 0, searches: 0, fetches: 0 };
   for (let round = 0; round < MAX_ROUNDS; round++) {
     const resp = await client.messages.create({
-      model, max_tokens: 2000, system, tools, messages,
+      model, max_tokens: 2000, system, tools: turnTools, messages,
       cache_control: { type: 'ephemeral' },
       ...(effort ? { output_config: { effort } } : {}),
     });
     const u = resp.usage || {};
     console.log(`[llm] route=${route} model=${model} round=${round} stop=${resp.stop_reason} ms=${Date.now() - t0} ` +
       `in=${u.input_tokens} cache_read=${u.cache_read_input_tokens} cache_write=${u.cache_creation_input_tokens} out=${u.output_tokens}`);
+    const c = callCost(model, u);
+    turnCost.usd += c.usd; turnCost.searches += c.searches; turnCost.fetches += c.fetches;
 
-    if (resp.content.some((b) => b.type === 'server_tool_use' || b.type === 'web_search_tool_result')) searched = true;
+    if (resp.content.some((b) => ['server_tool_use', 'web_search_tool_result', 'web_fetch_tool_result'].includes(b.type))) searched = true;
     if (resp.stop_reason === 'pause_turn') {            // long web search: send it back to continue
       messages.push({ role: 'assistant', content: resp.content });
       continue;
@@ -298,7 +357,10 @@ async function runAgent(userId, userText) {
         if (b.type !== 'tool_use') continue;            // server tools (web_search) are already resolved
         if (b.name === 'start_walkthrough') walkthrough = true;
         let out;
-        try { out = await runTool(userId, b.name, b.input || {}); } catch (e) { out = `Tool error: ${e.message}`; }
+        if (++toolCalls > MAX_TOOL_CALLS) out = 'Tool limit for this question reached. Answer now with what you have.';
+        else {
+          try { out = await runTool(userId, b.name, b.input || {}); } catch (e) { out = `Tool error: ${e.message}`; }
+        }
         console.log(`[tool] ${b.name}(${JSON.stringify(b.input)}) -> ${String(out).slice(0, 200)}`);
         results.push({ type: 'tool_result', tool_use_id: b.id, content: String(out) });
       }
@@ -309,6 +371,9 @@ async function runAgent(userId, userText) {
     break;
   }
   if (!raw) raw = '<speech>That took me too many steps. Could you ask it a bit more specifically?</speech>';
+  const day = await addSpend(turnCost.usd, turnCost);
+  console.log(`[cost] turn usd=${turnCost.usd.toFixed(4)} searches=${turnCost.searches} fetches=${turnCost.fetches} tools=${toolCalls}` +
+    `${day ? ` today_usd=${day.usd.toFixed(3)} today_turns=${day.turns}` : ''}`);
 
   const answer = parseAnswer(raw);
   if (walkthrough) answer.walkthrough = true;
