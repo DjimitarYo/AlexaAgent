@@ -21,7 +21,12 @@ function getClient() {
   }
   return clientPromise;
 }
-const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
+const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';           // search / reasoning / recipes
+const FAST_MODEL = process.env.CLAUDE_FAST_MODEL || 'claude-haiku-5-5';   // simple commands
+const ROUTING = (process.env.MODEL_ROUTING || 'on') !== 'off';
+// Effort: unset = model default (Sonnet 5.5: high, Haiku 5.5: medium). Lower = less thinking = faster.
+const SMART_EFFORT = process.env.CLAUDE_EFFORT || '';
+const FAST_EFFORT = process.env.CLAUDE_FAST_EFFORT || 'low';
 const TZ = process.env.TZ_NAME || 'Europe/Sofia';
 const MAX_ROUNDS = 8;
 const HISTORY_TURNS = 20;              // messages kept (10 exchanges)
@@ -160,13 +165,13 @@ async function runTool(userId, name, input) {
 }
 
 // ---------------- prompt ----------------
-function systemPrompt(facts, shoppingCount) {
-  const now = new Date().toLocaleString('en-GB', { timeZone: TZ, dateStyle: 'full', timeStyle: 'short' });
+// Stable part: identical on every request, so it can be cached together with the tools.
+// Nothing that changes per request (time, memory facts, list size) may go in here.
+function stableSystemPrompt() {
   const autoList = Object.entries(automations)
     .map(([k, v]) => `- ${k}: ${v.description}${v.confirm ? ' (ask for confirmation first)' : ''}`).join('\n');
 
   return `You are a friendly, sharp home assistant speaking through an Amazon Echo Show (speaker + touch screen).
-Current time: ${now} (${TZ}).
 
 HOW TO TALK
 - Sound like a person in a real conversation: warm, natural, contractions, no robotic phrasing. Vary your openings; don't start every answer the same way.
@@ -191,11 +196,34 @@ OUTPUT FORMAT (always, every answer)
 Structured screen version: "- " bullets, "1. " numbered steps, "## " sub-headings, short lines.
 </display>
 The display is optional for trivial answers (e.g. "done"). For recipes, plans, lists, comparisons and search results ALWAYS include it: ingredients as bullets, steps numbered.
-Recipes: say the name, cooking time and one tip out loud; full ingredients and steps go on the screen. Then offer to add ingredients to the shopping list.
+Recipes: say the name, cooking time and one tip out loud; full ingredients and steps go on the screen. Then offer to add ingredients to the shopping list.`;
+}
+const STABLE_SYSTEM = stableSystemPrompt(); // automations.json is read once at cold start
+
+// Volatile part: goes AFTER the cache breakpoint, so changing it never invalidates the cached prefix.
+function dynamicSystemPrompt(facts, shoppingCount) {
+  const now = new Date().toLocaleString('en-GB', { timeZone: TZ, dateStyle: 'full', timeStyle: 'short' });
+  return `Current time: ${now} (${TZ}).
 
 WHAT YOU KNOW ABOUT THE USER
 ${facts.length ? facts.map((f) => `- ${f}`).join('\n') : '- Nothing yet.'}
 Shopping list currently has ${shoppingCount} item(s).`;
+}
+
+// ---------------- model routing ----------------
+// GUESS: keyword rules tuned for how I expect the skill to be used. No extra model call (that would cost latency).
+// Order matters: anything that smells like search/reasoning goes to the smart model, even if it also
+// mentions the list or the time ("what time does Lidl close" -> smart). Unknown -> smart (safe default).
+const SMART_RE = /\b(weather|forecast|rain|news|price|prices|cost|costs|cheap|open|opens|close|closes|closing|hours|recipe|recipes|cook|bake|ingredients? for|how (do|does|to|long|much|many|can|should)|why|explain|compare|difference|best|recommend|suggest|plan|idea|ideas|step by step|walk me through|guide me|search|look up|find|latest|score|match|translate|who (is|was|won)|when (is|was|does)|where)\b/i;
+const FAST_RE = /\b(shopping|list|add|remove|delete|put|take off|remember|forget|what do you (know|remember)|what time is it|time is it|what('s| is) the (time|date)|today'?s date|what day|thanks|thank you|bye|goodbye|good night|stop|cancel|yes|yeah|yep|no|nope|ok|okay|sure|hi|hello|hey|turn (on|off)|switch (on|off)|run|trigger|start)\b/i;
+const FAST_MAX_WORDS = 14;
+
+function pickRoute(userText) {
+  if (!ROUTING) return 'smart';
+  const t = String(userText || '').trim();
+  if (SMART_RE.test(t)) return 'smart';
+  if (t.split(/\s+/).length <= FAST_MAX_WORDS && FAST_RE.test(t)) return 'fast';
+  return 'smart';
 }
 
 // ---------------- output parsing ----------------
@@ -213,14 +241,31 @@ async function runAgent(userId, userText) {
     data.get(userId, 'history'), data.get(userId, 'memory'), data.get(userId, 'shopping'),
   ]);
   const history = hist && Date.now() - hist.at < HISTORY_FRESH_MS ? hist.turns : [];
-  const system = systemPrompt(facts || [], (shopping || []).length);
+  const route = pickRoute(userText);
+  const model = route === 'fast' ? FAST_MODEL : MODEL;
+  const effort = route === 'fast' ? FAST_EFFORT : SMART_EFFORT;
+  // Cache order is tools -> system -> messages. Breakpoint 1 (1 h TTL) covers tools + stable system;
+  // the top-level cache_control (breakpoint 2) caches the growing conversation inside a tool loop.
+  // Caches are per model: Haiku and Sonnet each keep their own copy.
+  const system = [
+    { type: 'text', text: STABLE_SYSTEM, cache_control: { type: 'ephemeral', ttl: '1h' } },
+    { type: 'text', text: dynamicSystemPrompt(facts || [], (shopping || []).length) },
+  ];
   const messages = [...history, { role: 'user', content: userText }];
+  const t0 = Date.now();
 
   const client = await getClient();
   let raw = '';
   let walkthrough = false;
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    const resp = await client.messages.create({ model: MODEL, max_tokens: 2000, system, tools, messages });
+    const resp = await client.messages.create({
+      model, max_tokens: 2000, system, tools, messages,
+      cache_control: { type: 'ephemeral' },
+      ...(effort ? { output_config: { effort } } : {}),
+    });
+    const u = resp.usage || {};
+    console.log(`[llm] route=${route} model=${model} round=${round} stop=${resp.stop_reason} ms=${Date.now() - t0} ` +
+      `in=${u.input_tokens} cache_read=${u.cache_read_input_tokens} cache_write=${u.cache_creation_input_tokens} out=${u.output_tokens}`);
 
     if (resp.stop_reason === 'pause_turn') {            // long web search: send it back to continue
       messages.push({ role: 'assistant', content: resp.content });
@@ -256,4 +301,4 @@ async function runAgent(userId, userText) {
   return answer;
 }
 
-module.exports = { runAgent, parseAnswer };
+module.exports = { runAgent, parseAnswer, pickRoute };
