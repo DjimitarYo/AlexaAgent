@@ -4,7 +4,23 @@ const path = require('path');
 const Anthropic = require('@anthropic-ai/sdk');
 const { data } = require('./data');
 
-const client = new Anthropic(); // reads ANTHROPIC_API_KEY
+// API key: ANTHROPIC_API_KEY env var (Docker/local), or on Lambda an SSM SecureString named by
+// ANTHROPIC_API_KEY_PARAM. Fetched once per container on the first Claude call (worker only, so the
+// Alexa request path never waits on SSM). A failed fetch is not cached, so the next call retries.
+let clientPromise = null;
+function getClient() {
+  if (!clientPromise) {
+    clientPromise = (async () => {
+      if (process.env.ANTHROPIC_API_KEY) return new Anthropic();
+      const name = process.env.ANTHROPIC_API_KEY_PARAM;
+      if (!name) throw new Error('Set ANTHROPIC_API_KEY or ANTHROPIC_API_KEY_PARAM');
+      const { SSMClient, GetParameterCommand } = require('@aws-sdk/client-ssm');
+      const { Parameter } = await new SSMClient({}).send(new GetParameterCommand({ Name: name, WithDecryption: true }));
+      return new Anthropic({ apiKey: Parameter.Value });
+    })().catch((e) => { clientPromise = null; throw e; });
+  }
+  return clientPromise;
+}
 const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 const TZ = process.env.TZ_NAME || 'Europe/Sofia';
 const MAX_ROUNDS = 8;
@@ -13,6 +29,8 @@ const HISTORY_FRESH_MS = 6 * 3600e3;   // after 6 h of silence the conversation 
 
 let automations = {};
 try { automations = JSON.parse(fs.readFileSync(path.join(__dirname, 'automations.json'), 'utf8')); } catch { /* none */ }
+// Skip entries that still hold a placeholder URL, so the agent never offers an action that can't run.
+automations = Object.fromEntries(Object.entries(automations).filter(([, a]) => a && a.url && !a.url.includes('REPLACE')));
 
 // ---------------- tools ----------------
 const tools = [
@@ -198,6 +216,7 @@ async function runAgent(userId, userText) {
   const system = systemPrompt(facts || [], (shopping || []).length);
   const messages = [...history, { role: 'user', content: userText }];
 
+  const client = await getClient();
   let raw = '';
   let walkthrough = false;
   for (let round = 0; round < MAX_ROUNDS; round++) {

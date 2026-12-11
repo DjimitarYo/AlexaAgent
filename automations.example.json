@@ -1,0 +1,13 @@
+{
+  "living_room_lights_off": {
+    "description": "Turns off the living room lights (Home Assistant webhook).",
+    "url": "https://REPLACE-with-the-public-webhook-address-from-Home-Assistant-Cloud",
+    "method": "POST"
+  },
+  "good_night": {
+    "description": "Good-night scene: lights off, heating to 19 degrees, locks the door.",
+    "url": "https://REPLACE-with-the-public-webhook-address-from-Home-Assistant-Cloud",
+    "method": "POST",
+    "confirm": true
+  }
+}

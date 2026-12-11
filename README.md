@@ -30,7 +30,9 @@ Check `https://alexa.yourdomain.com/health` returns `ok`.
 You never need to publish the skill. Development mode works on every device on your account.
 
 ## 4. Add your own automations
-Edit `automations.json` and add a name, description and webhook URL. The description is what Claude reads to decide when to use it.
+Copy `automations.example.json` to `automations.json` (gitignored: webhook URLs are unauthenticated secrets) and add a name,
+description and webhook URL. The description is what Claude reads to decide when to use it. Entries whose URL still contains
+`REPLACE` are skipped. On Lambda the URL must be internet-reachable, e.g. a Home Assistant Cloud webhook (see ../RUNBOOK.md section 7).
 `"confirm": true` makes the agent ask before running it. Restart: `docker compose restart agent`.
 Any webhook works: Home Assistant, n8n, Power Automate / Logic Apps, your own .NET API.
 
@@ -64,12 +66,13 @@ Alexa invokes the function directly, so you don't need a public URL, a certifica
 Slow answers run in a second async invocation and are stored in DynamoDB (items expire after 1 h).
 Prereqs: AWS account, AWS CLI (`aws configure`), SAM CLI, Node 22.
 1. Create the skill in the Alexa console first (steps 2.1-2.4 above) and copy its Skill ID.
-2. Deploy (Ireland, closest Alexa EU region):
+2. Store the Anthropic API key in SSM (once; paste the key when prompted), then deploy (Ireland, closest Alexa EU region):
    ```
+   read -rs -p "Key: " K && aws ssm put-parameter --region eu-west-1 --name /home-agent/anthropic-api-key --type SecureString --value "$K"; unset K
    sam build
    sam deploy --guided --region eu-west-1
    ```
-   Answer the prompts: stack name `home-agent`, AlexaSkillId, AnthropicApiKey, leave AllowedUserIds empty for now.
+   Answer the prompts: stack name `home-agent`, AlexaSkillId, keep the default AnthropicApiKeyParam, leave AllowedUserIds empty for now.
 3. Copy the `FunctionArn` output. In the Alexa console go to Endpoint, choose AWS Lambda ARN, paste it as Default Region, then Save.
 4. Test ("open home agent"). Find your userId in CloudWatch Logs (`sam logs -n AgentFunction --tail`),
    then set AllowedUserIds in samconfig.toml and run `sam build && sam deploy` (see the Workflow section below).
@@ -104,4 +107,5 @@ Code lives in GitHub (main). Deploy from CloudShell:
 samconfig.toml is NOT in git (it holds account-specific settings: skill ID, allowed user, model). It lives only in CloudShell.
 To change a parameter permanently, edit parameter_overrides in samconfig.toml in CloudShell, then sam build && sam deploy
 (full commands: ../RUNBOOK.md section 3, outside this repo). `--parameter-overrides` on the command line is not saved.
-Avoid `sam deploy --guided` after the first deploy: it asks for AnthropicApiKey again, and a blank answer may overwrite the key.
+The Anthropic API key is NOT a stack parameter: it lives in the SSM SecureString /home-agent/anthropic-api-key, created once
+before the first deploy (../RUNBOOK.md section 4). Avoid `sam deploy --guided` after the first deploy: it re-asks every parameter.

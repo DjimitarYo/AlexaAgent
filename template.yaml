@@ -6,9 +6,11 @@ Parameters:
   AlexaSkillId:
     Type: String
     Description: amzn1.ask.skill.xxxx (from the Alexa developer console)
-  AnthropicApiKey:
+  AnthropicApiKeyParam:
     Type: String
-    NoEcho: true
+    Default: /home-agent/anthropic-api-key
+    AllowedPattern: '^/.+'
+    Description: Name of the SSM SecureString holding the Anthropic API key (create it before deploying, see RUNBOOK)
   AllowedUserIds:
     Type: String
     Default: ''
@@ -59,7 +61,7 @@ Resources:
           DATA_TABLE: !Ref DataTable
           SEARCH_COUNTRY: BG
           ALEXA_SKILL_ID: !Ref AlexaSkillId
-          ANTHROPIC_API_KEY: !Ref AnthropicApiKey
+          ANTHROPIC_API_KEY_PARAM: !Ref AnthropicApiKeyParam
           ALLOWED_USER_IDS: !Ref AllowedUserIds
           CLAUDE_MODEL: !Ref ClaudeModel
           TZ_NAME: Europe/Sofia
@@ -67,6 +69,15 @@ Resources:
         - DynamoDBCrudPolicy: { TableName: !Ref JobsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref DataTable }
         - LambdaInvokePolicy: { FunctionName: !Sub '${AWS::StackName}-agent' }
+        - Statement:
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${AnthropicApiKeyParam}'
+            - Effect: Allow                 # decrypt the SecureString (aws/ssm key), only when called through SSM
+              Action: kms:Decrypt
+              Resource: '*'
+              Condition:
+                StringEquals: { 'kms:ViaService': !Sub 'ssm.${AWS::Region}.amazonaws.com' }
       Events:
         Alexa:
           Type: AlexaSkill
