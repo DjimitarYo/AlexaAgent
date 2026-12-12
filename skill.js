@@ -156,6 +156,39 @@ async function progressive(h, speech) {
   } catch (_) { /* not critical */ }
 }
 
+// ---------- turn log ----------
+// One JSON line per Alexa request in CloudWatch: what Alexa heard, what the skill said back, how long it took.
+// Find them with the filter pattern "[turn]". Only the tail of the user and session ids is logged.
+const plain = (ssml) => String(ssml || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+const clip = (t, n) => (t.length > n ? `${t.slice(0, n)}...` : t);
+const tail = (id) => String(id || '').slice(-6);
+function logTurn(h, response, err) {
+  try {
+    const env = h.requestEnvelope;
+    const req = env.request;
+    const t0 = h.attributesManager.getRequestAttributes().t0;
+    const line = {
+      type: req.type,
+      intent: req.intent ? req.intent.name : undefined,
+      heard: req.intent ? Alexa.getSlotValue(env, 'query') || undefined : undefined,
+      said: response && response.outputSpeech ? clip(plain(response.outputSpeech.ssml || response.outputSpeech.text), 700) : undefined,
+      ends: response ? response.shouldEndSession : undefined,
+      ms: t0 ? Date.now() - t0 : undefined,
+      user: tail(Alexa.getUserId(env)),
+      session: env.session ? tail(env.session.sessionId) : undefined,
+      newSession: env.session ? env.session.new || undefined : undefined,
+      locale: req.locale,
+      reason: req.reason,                       // SessionEndedRequest: USER_INITIATED / EXCEEDED_MAX_REPROMPTS / ERROR
+      alexaError: req.error || undefined,       // SessionEndedRequest with reason ERROR: Alexa's own complaint
+      error: err ? err.message : undefined,
+      userId: err && err.message === 'USER_NOT_ALLOWED' ? Alexa.getUserId(env) : undefined, // full id, to add to AllowedUserIds
+    };
+    console.log(`[turn] ${JSON.stringify(line)}`);
+  } catch (e) { console.warn(`[turn] log failed: ${e.message}`); }
+}
+const TimerInterceptor = { process(h) { h.attributesManager.getRequestAttributes().t0 = Date.now(); } };
+const TurnLogInterceptor = { process(h, response) { logTurn(h, response); } };
+
 // ---------- handlers ----------
 const GuardInterceptor = {
   process(h) {
@@ -279,17 +312,19 @@ const SessionEndedHandler = {
 const ErrorHandler = {
   canHandle: () => true,
   handle(h, err) {
-    console.error('Skill error:', err.message);
-    if (err.message === 'USER_NOT_ALLOWED') {
-      return h.responseBuilder.speak('This assistant is private.').withShouldEndSession(true).getResponse();
-    }
-    return h.responseBuilder.speak('Something went wrong.').reprompt('Try again?').getResponse();
+    if (err.message !== 'USER_NOT_ALLOWED') console.error('Skill error:', err.stack || err.message);
+    const response = err.message === 'USER_NOT_ALLOWED'
+      ? h.responseBuilder.speak('This assistant is private.').withShouldEndSession(true).getResponse()
+      : h.responseBuilder.speak('Something went wrong.').reprompt('Try again?').getResponse();
+    logTurn(h, response, err); // response interceptors do not run after an error
+    return response;
   },
 };
 
 // ---------- wiring ----------
 const builder = Alexa.SkillBuilders.custom()
-  .addRequestInterceptors(GuardInterceptor)
+  .addRequestInterceptors(TimerInterceptor, GuardInterceptor)
+  .addResponseInterceptors(TurnLogInterceptor)
   .addRequestHandlers(LaunchHandler, StepHandler, ChatHandler, ResultHandler, HelpHandler, StopHandler,
     FallbackHandler, SessionEndedHandler)
   .addErrorHandlers(ErrorHandler)

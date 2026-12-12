@@ -1,0 +1,111 @@
+# Deploys the SAM stack on every push to main. No AWS keys are stored in GitHub: the job signs in with OIDC
+# as a role that only this repo's main branch can assume (created by scripts/ci-setup.sh in CloudShell).
+# All account-specific values (samconfig.toml, automations.json, Alexa login) are read from SSM at run time.
+# This repo is public, so run logs are public: every deploy parameter value is masked before anything prints.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'scripts/ci-setup.sh', 'scripts/alexa-login.sh', 'scripts/spotify-login.sh']
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit or tag to deploy (empty = latest main). Use an older commit to roll back.
+        required: false
+      model:
+        description: Also upload interaction-model.json and rebuild the Alexa model
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write   # OIDC token for AWS
+  contents: read
+
+concurrency:
+  group: deploy     # one deploy at a time; later pushes wait
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash     # bash -eo pipefail
+
+env:
+  AWS_REGION: eu-west-1
+  STACK: home-agent
+  SAM_CLI_TELEMETRY: '0'
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check the code loads
+        run: |
+          npm ci
+          for f in *.js; do node --check "$f"; done
+          node -e "require('./lambda')"
+          node -e "JSON.parse(require('fs').readFileSync('interaction-model.json','utf8'))"
+
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Load deploy settings from SSM (masked)
+        run: |
+          aws ssm get-parameter --name /home-agent/deploy/samconfig-toml --with-decryption \
+            --query Parameter.Value --output text > samconfig.toml
+          python3 scripts/ci-mask.py samconfig.toml
+          # automations.json is not in git (webhook URLs are secrets); an absent parameter means "no automations"
+          if aws ssm get-parameter --name /home-agent/deploy/automations-json --with-decryption \
+               --query Parameter.Value --output text > automations.json 2>/dev/null; then
+            node -e "JSON.parse(require('fs').readFileSync('automations.json','utf8'))"
+          else
+            echo '{}' > automations.json
+          fi
+
+      - uses: aws-actions/setup-sam@341eee193f458fa5aae5d52c94b0c5cf3a1c5a52 # v3
+        with:
+          use-installer: true
+
+      - name: Build
+        run: sam build
+
+      - name: Deploy
+        run: |
+          # the "Parameter overrides" summary line is dropped as well as masked
+          sam deploy --stack-name "$STACK" --region "$AWS_REGION" \
+            --no-confirm-changeset --no-fail-on-empty-changeset --no-progressbar 2>&1 \
+            | grep -v --line-buffered 'Parameter overrides'
+
+      - name: Check the function updated
+        run: |
+          aws lambda wait function-updated-v2 --function-name "$STACK-agent"
+          aws lambda get-function-configuration --function-name "$STACK-agent" \
+            --query '{status:LastUpdateStatus,modified:LastModified,runtime:Runtime}' --output table
+
+      - name: Upload the Alexa interaction model if it changed
+        env:
+          BEFORE: ${{ github.event.before }}
+          FORCE: ${{ inputs.model }}
+        run: |
+          changed=no
+          if [ "$FORCE" = "true" ]; then changed=yes
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then changed=yes   # force-push: cannot compare
+            elif git diff --name-only "$BEFORE" "$GITHUB_SHA" | grep -qx 'interaction-model.json'; then changed=yes; fi
+          fi
+          if [ "$changed" = no ]; then echo "interaction-model.json unchanged, nothing to upload."; exit 0; fi
+          bash scripts/alexa-model-upload.sh

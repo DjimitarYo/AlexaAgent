@@ -77,9 +77,14 @@ function lambdaStore() {
     // called by the worker invocation
     async runWorker({ userId, jobId, question }) {
       let answer;
+      let error;
+      const t0 = Date.now();
       try { answer = await runAgent(userId, question); } catch (e) {
-        console.error(e); answer = { speech: 'Something went wrong talking to the agent.' };
+        console.error(e); error = e.message; answer = { speech: 'Something went wrong talking to the agent.' };
       }
+      // one line per agent run, so an answer that came too late to be spoken is still visible in the logs
+      console.log(`[job] ${JSON.stringify({ job: jobId, user: String(userId).slice(-6), ms: Date.now() - t0, q: question,
+        speech: String(answer.speech || '').slice(0, 700), display: answer.display ? true : undefined, error })}`);
       await db.send(new UpdateCommand({
         TableName: TABLE,
         Key: { userId },

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-time setup for "deploy from GitHub + read logs from chat". Run in CloudShell:
 #   cd ~/alexa-agent && git pull && bash scripts/ci-setup.sh
-# Safe to run again: it updates what exists. Run it again after editing samconfig.toml or automations.json
+# Safe to run again: it updates what exists. --new-key replaces the log reader's access key. Run it again after editing samconfig.toml or automations.json
 # in CloudShell, so GitHub deploys with the same values (SSM is what the GitHub deploy reads).
 #
 # What it does:
@@ -17,7 +17,8 @@ REPO_SLUG=DjimitarYo/AlexaAgent
 ROLE=gha-home-agent-deploy
 READER=home-agent-logs-reader
 LOG_GROUP=/aws/lambda/$FN
-export AWS_DEFAULT_REGION=$REGION AWS_PAGER=""
+# CloudShell sets AWS_REGION to the console region, and that wins over AWS_DEFAULT_REGION: set both
+export AWS_REGION=$REGION AWS_DEFAULT_REGION=$REGION AWS_PAGER=""
 
 [ -f samconfig.toml ] || { echo "Run this from ~/alexa-agent (samconfig.toml not found here)."; exit 1; }
 ACCT=$(aws sts get-caller-identity --query Account --output text)
@@ -127,19 +128,25 @@ cat > /tmp/reader-policy.json <<JSON
     "Resource": "arn:aws:lambda:$REGION:$ACCT:function:$FN" } ] }
 JSON
 aws iam put-user-policy --user-name $READER --policy-name read-agent-logs --policy-document file:///tmp/reader-policy.json
-KEYS=$(aws iam list-access-keys --user-name $READER --query 'length(AccessKeyMetadata)' --output text)
-NEWKEY=""
-if [ "$KEYS" = 0 ]; then
-  NEWKEY=$(aws iam create-access-key --user-name $READER --query 'AccessKey.[AccessKeyId,SecretAccessKey]' --output text)
-else
-  echo "   $READER already has an access key; none created. To replace it:"
-  echo "   aws iam list-access-keys --user-name $READER   then   aws iam delete-access-key ...   and run this again"
-fi
 
 echo "== 4/4 Log retention"
 aws logs put-retention-policy --log-group-name $LOG_GROUP --retention-in-days 30
 echo "   $LOG_GROUP keeps 30 days"
 rm -f /tmp/gha-trust.json /tmp/gha-policy.json /tmp/reader-policy.json
+
+# the access key comes last, so nothing can fail between creating it and showing it
+if [ "${1:-}" = "--new-key" ]; then
+  for k in $(aws iam list-access-keys --user-name $READER --query 'AccessKeyMetadata[].AccessKeyId' --output text); do
+    aws iam delete-access-key --user-name $READER --access-key-id "$k"; echo "deleted old access key ...${k: -4}"
+  done
+fi
+KEYS=$(aws iam list-access-keys --user-name $READER --query 'length(AccessKeyMetadata)' --output text)
+NEWKEY=""
+if [ "$KEYS" = 0 ]; then
+  NEWKEY=$(aws iam create-access-key --user-name $READER --query 'AccessKey.[AccessKeyId,SecretAccessKey]' --output text)
+else
+  echo "$READER already has an access key; none created. For a new one: bash scripts/ci-setup.sh --new-key"
+fi
 
 echo
 echo "================ DONE. Two things to copy ================"
