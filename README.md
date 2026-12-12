@@ -133,12 +133,31 @@ Ask "walk me through ... step by step". The steps are saved (12 h), and each ste
 Next/previous/repeat are answered from the saved steps, without calling Claude, so they come back immediately.
 Re-paste interaction-model.json and Build: it adds AMAZON.NextIntent / PreviousIntent / RepeatIntent.
 
-## Workflow (GitHub -> CloudShell)
-Code lives in GitHub (main). Deploy from CloudShell:
-  git clone https://github.com/DjimitarYo/AlexaAgent.git alexa-agent   (first time; later: cd alexa-agent && git pull)
-  sam build && sam deploy
-samconfig.toml is NOT in git (it holds account-specific settings: skill ID, allowed user, model). It lives only in CloudShell.
-To change a parameter permanently, edit parameter_overrides in samconfig.toml in CloudShell, then sam build && sam deploy
-(full commands: ../RUNBOOK.md section 3, outside this repo). `--parameter-overrides` on the command line is not saved.
+## Workflow (push to main = deploy)
+Code lives in GitHub (main). Every push to main that touches code deploys the stack through GitHub Actions
+(.github/workflows/deploy.yml): load check, sam build, sam deploy, and, when interaction-model.json changed, upload of
+the model to the Alexa skill with a model build. Pushes that only change .md files do not deploy.
+- No AWS keys in GitHub. The job signs in with OIDC as the role gha-home-agent-deploy, which only this repo's main branch
+  can assume. The single GitHub setting is the repository secret AWS_DEPLOY_ROLE_ARN.
+- Account-specific settings stay out of git. The job reads them from SSM: /home-agent/deploy/samconfig-toml
+  (skill ID, allowed user, model, ...) and /home-agent/deploy/automations-json. Because the repo and its run logs are
+  public, every parameter value is masked in the log.
+- One-time setup, in CloudShell: `bash scripts/ci-setup.sh` (role, SSM copies, read-only log reader, 30-day log retention).
+  To change a parameter later: edit samconfig.toml in CloudShell, run `bash scripts/ci-setup.sh` again, then re-run the
+  Deploy workflow (Actions -> Deploy -> Run workflow).
+- One-time, for the model upload: `bash scripts/alexa-login.sh` in CloudShell (Login with Amazon; tokens go to SSM under
+  /home-agent/alexa/). Without it the deploy still works and only warns that the model must be pasted and built by hand.
+- Roll back: revert the commit and push, or Actions -> Deploy -> Run workflow with an older commit (not older than the
+  commit that added the workflow).
+- CloudShell still works as a fallback: `git pull && sam build && sam deploy`.
 The Anthropic API key is NOT a stack parameter: it lives in the SSM SecureString /home-agent/anthropic-api-key, created once
 before the first deploy (../RUNBOOK.md section 4). Avoid `sam deploy --guided` after the first deploy: it re-asks every parameter.
+
+## Logs
+Log group /aws/lambda/home-agent-agent. Besides `[llm]`, `[tool]`, `[cost]` and `[api]` lines there is:
+- `[turn] {json}`: one line per Alexa request: type, intent, heard (what Alexa passed to the skill), said (what the skill
+  answered), ms, session, and for SessionEndedRequest the reason and Alexa's own error. A request from a user who is not
+  allowed logs the full userId, so it can be added to AllowedUserIds.
+- `[job] {json}`: one line per agent run: question, answer, duration, error. Shows answers that came too late to be spoken.
+Last turns: `aws logs filter-log-events --log-group-name /aws/lambda/home-agent-agent --filter-pattern '"[turn]"' --start-time $(($(date +%s) - 3600))000 --query 'events[].message' --output text`
+Phrases Alexa never routed to the skill are not here; those are only in the Alexa app's voice history.
