@@ -118,7 +118,7 @@ Re-paste interaction-model.json in the Alexa console and click Build (new sample
   you agree. Needs the playlist scopes, so tokens from before this feature must be renewed (RUNBOOK §4d).
 - Needs Spotify Premium, a Spotify app (Development Mode) and a refresh token in SSM; the Lambda writes back rotated
   tokens. Parameters: SpotifyClientId (empty = off), SpotifyTokenParam, SpotifyDevice. Setup: RUNBOOK §4d.
-- One-time login helper: tools/spotify-spike.js in the project folder (outside this repo).
+- Login: `bash scripts/spotify-login.sh` in CloudShell (PKCE login, token goes straight into SSM, no copy/paste).
 
 ## Step-by-step mode (recipes, how-tos)
 Ask "walk me through ... step by step". The steps are saved (12 h), and each step stays on screen with the mic closed.
