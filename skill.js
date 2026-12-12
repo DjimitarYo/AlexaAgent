@@ -119,6 +119,9 @@ async function respond(h, question, answer) {
     const w = await loadWalk(userIdOf(h));
     if (w) return stepResponse(h, w, answer.speech);
   }
+  // Music just started on Spotify: say the one-liner and close the session, so no APL card covers the
+  // Now Playing screen and no "Anything else?" reprompt talks over the music.
+  if (answer.music) return h.responseBuilder.speak(toSsml(answer.speech)).withShouldEndSession(true).getResponse();
   const rb = withScreen(h, h.responseBuilder, question, answer).speak(toSsml(answer.speech));
   if (answer.end) return rb.withShouldEndSession(true).getResponse();
   return rb.reprompt('Anything else?').getResponse();

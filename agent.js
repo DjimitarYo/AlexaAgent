@@ -5,6 +5,7 @@ const Anthropic = require('@anthropic-ai/sdk');
 const { data } = require('./data');
 const { getWeather, getRoadInfo, getSkiReport } = require('./enrich');
 const { callCost, spentToday, addSpend, DAILY_BUDGET_USD } = require('./cost');
+const spotify = require('./spotify');
 
 // API key: ANTHROPIC_API_KEY env var (Docker/local), or on Lambda an SSM SecureString named by
 // ANTHROPIC_API_KEY_PARAM. Fetched once per container on the first Claude call (worker only, so the
@@ -132,6 +133,7 @@ const tools = [
     input_schema: { type: 'object', properties: {} },
   },
 ];
+if (spotify.enabled) tools.push(...spotify.tools);
 if (Object.keys(automations).length) {
   tools.push({
     name: 'run_automation',
@@ -166,6 +168,12 @@ async function runTool(userId, name, input) {
 
     case 'get_ski_report':
       return getSkiReport(input);
+
+    case 'play_music':
+      return spotify.playMusic(input);
+
+    case 'music_control':
+      return spotify.musicControl(input);
 
     case 'start_walkthrough': {
       const steps = (input.steps || []).map((x) => String(x).trim()).filter(Boolean);
@@ -250,7 +258,8 @@ WHAT YOU CAN DO (and ONLY this)
 - memory: remember durable facts and preferences the user tells you, and use them.
 - start_walkthrough: guide the user step by step (cooking, how-tos). Use it when they say "step by step", "walk me through", "guide me". The user then says "next", "previous" or "repeat" whenever they are ready, which the device handles without you.
 - get_current_time.
-${autoList ? `- run_automation with these automations:\n${autoList}` : '- No home automations are configured yet.'}
+${spotify.enabled ? `- play_music and music_control: Spotify on this Echo ("${spotify.DEVICE_NAME}"). The user's spoken description is often vague or misheard: work out the real title and artist first (your own knowledge, or one web_search when unsure, e.g. "the Bulgarian song from Eurovision 2007"), then call play_music with a precise query. When music starts, say only one short line naming what's playing (e.g. "Here's Molitva by Marija Šerifović."), no question and no offer, and skip the display.
+` : '- No music service is connected.\n'}${autoList ? `- run_automation with these automations:\n${autoList}` : '- No home automations are configured yet.'}
 Never offer or promise an action you have no tool for. If asked for something you can't do, say so briefly and suggest what you can do instead.
 Never say you did something unless the tool call succeeded.
 
@@ -283,7 +292,7 @@ TODAY'S SPENDING LIMIT IS REACHED: web search is off until tomorrow. Weather, ro
 // Order matters: anything that smells like search/reasoning goes to the smart model, even if it also
 // mentions the list or the time ("what time does Lidl close" -> smart). Unknown -> smart (safe default).
 const SMART_RE = /\b(weather|forecast|rain|snow|ski|lifts?|traffic|road|roads|drive|driving|news|price|prices|cost|costs|cheap|open|opens|close|closes|closing|hours|recipe|recipes|cook|bake|ingredients? for|how (do|does|to|long|much|many|can|should)|why|explain|compare|difference|best|recommend|suggest|plan|idea|ideas|step by step|walk me through|guide me|search|look up|find|latest|score|match|translate|who (is|was|won)|when (is|was|does)|where)\b/i;
-const FAST_RE = /\b(shopping|list|add|remove|delete|put|take off|remember|forget|what do you (know|remember)|what time is it|time is it|what('s| is) the (time|date)|today'?s date|what day|turn (on|off)|switch (on|off))\b/i;
+const FAST_RE = /\b(pause|resume|unpause|skip|next song|next track|previous song|volume|louder|quieter|what('s| is) (playing|this song)|what song|stop the music|shopping|list|add|remove|delete|put|take off|remember|forget|what do you (know|remember)|what time is it|time is it|what('s| is) the (time|date)|today'?s date|what day|turn (on|off)|switch (on|off))\b/i;
 const FAST_MAX_WORDS = 14;
 
 function pickRoute(userText, history = []) {
@@ -331,6 +340,7 @@ async function runAgent(userId, userText) {
   const client = await getClient();
   let raw = '';
   let walkthrough = false;
+  let music = false;
   let searched = false;
   let toolCalls = 0;
   const turnCost = { usd: 0, searches: 0, fetches: 0 };
@@ -363,6 +373,8 @@ async function runAgent(userId, userText) {
         else {
           try { out = await runTool(userId, b.name, b.input || {}); } catch (e) { out = `Tool error: ${e.message}`; }
         }
+        if ((b.name === 'play_music' && /^PLAYING/.test(String(out)))
+          || (b.name === 'music_control' && ['resume', 'next', 'previous'].includes((b.input || {}).action) && /^Done/.test(String(out)))) music = true;
         console.log(`[tool] ${b.name}(${JSON.stringify(b.input)}) -> ${String(out).slice(0, 200)}`);
         results.push({ type: 'tool_result', tool_use_id: b.id, content: String(out) });
       }
@@ -379,6 +391,7 @@ async function runAgent(userId, userText) {
 
   const answer = parseAnswer(raw);
   if (walkthrough) answer.walkthrough = true;
+  if (music) answer.music = true;   // the skill closes the session so the reprompt doesn't talk over the music
   // keep a compact text-only history (tool details are not needed for follow-ups)
   const turns = [...history,
     { role: 'user', content: userText },

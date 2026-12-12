@@ -22,6 +22,19 @@ Parameters:
   ClaudeModel:
     Type: String
     Default: claude-sonnet-5-5
+  SpotifyClientId:
+    Type: String
+    Default: ''
+    Description: Spotify app Client ID (developer.spotify.com). Empty = music tools off. See RUNBOOK §4d
+  SpotifyTokenParam:
+    Type: String
+    Default: /home-agent/spotify-refresh-token
+    AllowedPattern: '^/.+'
+    Description: SSM SecureString holding the Spotify refresh token (the Lambda overwrites it when Spotify rotates it)
+  SpotifyDevice:
+    Type: String
+    Default: Homie Alexa
+    Description: Name of the Echo as Spotify lists it (GET /me/player/devices)
 
 Globals:
   Function:
@@ -71,6 +84,9 @@ Resources:
           ALLOWED_USER_IDS: !Ref AllowedUserIds
           CLAUDE_MODEL: !Ref ClaudeModel
           TZ_NAME: Europe/Sofia
+          SPOTIFY_CLIENT_ID: !Ref SpotifyClientId
+          SPOTIFY_TOKEN_PARAM: !Ref SpotifyTokenParam
+          SPOTIFY_DEVICE: !Ref SpotifyDevice
       Policies:
         - DynamoDBCrudPolicy: { TableName: !Ref JobsTable }
         - DynamoDBCrudPolicy: { TableName: !Ref DataTable }
@@ -80,8 +96,13 @@ Resources:
               Action: ssm:GetParameter
               Resource:
                 - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${AnthropicApiKeyParam}'
-            - Effect: Allow                 # decrypt the SecureString (aws/ssm key), only when called through SSM
-              Action: kms:Decrypt
+                - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SpotifyTokenParam}'
+            - Effect: Allow                 # Spotify may rotate the refresh token; the new one must replace the old
+              Action: ssm:PutParameter
+              Resource:
+                - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SpotifyTokenParam}'
+            - Effect: Allow                 # decrypt/encrypt the SecureStrings (aws/ssm key), only when called through SSM
+              Action: [kms:Decrypt, kms:Encrypt]
               Resource: '*'
               Condition:
                 StringEquals: { 'kms:ViaService': !Sub 'ssm.${AWS::Region}.amazonaws.com' }

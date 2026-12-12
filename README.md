@@ -108,6 +108,15 @@ Update an existing deployment: upload the new zip to CloudShell, then
 (-o overwrites the code but keeps samconfig.toml, so your Skill ID, key and userId are reused.)
 Re-paste interaction-model.json in the Alexa console and click Build (new sample phrases help recognition).
 
+## v4: Spotify music
+- play_music: Claude works out the real title and artist from a vague or misheard description (its own knowledge, or one
+  web search), then searches Spotify precisely and plays the top hit on the Echo as a Spotify Connect device.
+- music_control: pause, resume, next, previous, volume (set / up / down), queue a song, what's playing.
+- When music starts the skill says one short line and closes the session (no screen card, no reprompt over the music).
+- Needs Spotify Premium, a Spotify app (Development Mode) and a refresh token in SSM; the Lambda writes back rotated
+  tokens. Parameters: SpotifyClientId (empty = off), SpotifyTokenParam, SpotifyDevice. Setup: RUNBOOK §4d.
+- One-time login helper: tools/spotify-spike.js in the project folder (outside this repo).
+
 ## Step-by-step mode (recipes, how-tos)
 Ask "walk me through ... step by step". The steps are saved (12 h), and each step stays on screen with the mic closed.
 - Within ~30 s of a step: "Alexa, next" / "Alexa, repeat" / "Alexa, previous"
