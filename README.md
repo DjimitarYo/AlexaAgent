@@ -91,6 +91,12 @@ Update later: edit code or automations.json, then `sam build && sam deploy`.
 
 ## v3: data tools and cost guards
 - get_weather: Open-Meteo forecast (free, no key). Ski resorts get base and top-of-mountain weather, freezing level and new snow.
+- get_weather extras for Bulgaria (all free, no keys, best effort): official NIMH warnings for the place's region from the
+  Meteoalarm feed (only yellow and above are spoken), air quality for towns (Open-Meteo, CAMS model), sea temperature and
+  waves for Black Sea places (Open-Meteo marine), and summit weather for peaks (Musala, Vihren, Cherni Vrah, Botev,
+  Malyovitsa, Seven Rila Lakes). The ski report also shows a warning for the resort's region.
+- get_bg_calendar (bgcal.js, no network): Bulgarian public holidays with the moved-day-off rule, Orthodox Easter, and the
+  major name days by date or by first name (Latin spellings such as "Dimitar" are matched to Cyrillic).
 - get_road_info: Bulgarian roads from local public sources, no keys. Official АПИ closures, roadworks, reversible lanes and
   weather warnings (traffic.api.bg) filtered to the roads on the way (Bansko, Borovets, Pamporovo routes are built in; other
   places use the regions on a straight line), plus BGtoll toll-camera congestion (bgtoll.bg, current vs usual speed,

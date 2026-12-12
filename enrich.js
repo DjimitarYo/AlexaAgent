@@ -64,12 +64,32 @@ async function memCached(key, ttlMs, fn) {
 // Ski resorts: base and top lift heights so one call gives valley and summit weather.
 // Coordinates are approximate resort centres; heights from the resorts' published ranges.
 const RESORTS = {
-  bansko:     { name: 'Bansko',          lat: 41.80, lon: 23.45, base: 990,  top: 2530 },
-  borovets:   { name: 'Borovets',        lat: 42.25, lon: 23.58, base: 1350, top: 2560 },
-  pamporovo:  { name: 'Pamporovo',       lat: 41.64, lon: 24.69, base: 1450, top: 1926 },
-  vitosha:    { name: 'Vitosha (Aleko)', lat: 42.58, lon: 23.29, base: 1500, top: 2290 },
-  dobrinishte:{ name: 'Dobrinishte',     lat: 41.79, lon: 23.53, base: 1100, top: 2200 },
+  bansko:     { name: 'Bansko',          lat: 41.80, lon: 23.45, base: 990,  top: 2530, region: 'Благоевград' },
+  borovets:   { name: 'Borovets',        lat: 42.25, lon: 23.58, base: 1350, top: 2560, region: 'София' },
+  pamporovo:  { name: 'Pamporovo',       lat: 41.64, lon: 24.69, base: 1450, top: 1926, region: 'Смолян' },
+  vitosha:    { name: 'Vitosha (Aleko)', lat: 42.58, lon: 23.29, base: 1500, top: 2290, region: 'София (столица)' },
+  dobrinishte:{ name: 'Dobrinishte',     lat: 41.79, lon: 23.53, base: 1100, top: 2200, region: 'Благоевград' },
 };
+// Peaks and high huts hikers ask about: one point at summit height (approximate coordinates, published heights).
+const PEAKS = {
+  musala:           { name: 'Musala peak',          lat: 42.179, lon: 23.585, top: 2925, region: 'София' },
+  vihren:           { name: 'Vihren peak',          lat: 41.767, lon: 23.399, top: 2914, region: 'Благоевград' },
+  'cherni vrah':    { name: 'Cherni Vrah (Vitosha)', lat: 42.563, lon: 23.278, top: 2290, region: 'София (столица)' },
+  botev:            { name: 'Botev peak',           lat: 42.717, lon: 24.917, top: 2376, region: 'Пловдив' },
+  malyovitsa:       { name: 'Malyovitsa peak',      lat: 42.171, lon: 23.367, top: 2729, region: 'София' },
+  'seven rila lakes': { name: 'Seven Rila Lakes',   lat: 42.203, lon: 23.320, top: 2300, region: 'Кюстендил' },
+};
+const PEAK_ALIASES = { 'мусала': 'musala', 'вихрен': 'vihren', 'черни връх': 'cherni vrah', 'cherni vruh': 'cherni vrah', 'black peak': 'cherni vrah',
+  'ботев': 'botev', 'мальовица': 'malyovitsa', 'maliovitsa': 'malyovitsa', 'rila lakes': 'seven rila lakes', 'седемте рилски езера': 'seven rila lakes' };
+function findPeak(place) {
+  const p = String(place || '').toLowerCase();
+  const has = (k) => (/^[a-z ]+$/.test(k) ? new RegExp(`\\b${k}\\b`).test(p) : p.includes(k));   // "botev" must not match Botevgrad
+  for (const [k, r] of Object.entries(PEAKS)) if (has(k)) return r;
+  for (const [alias, k] of Object.entries(PEAK_ALIASES)) if (has(alias)) return PEAKS[k];
+  return null;
+}
+// Black Sea coast: places that also get sea temperature and waves.
+const COAST_RE = /\b(varna|burgas|bourgas|sozopol|nes+ebar|sunny beach|golden sands|balchik|pomorie|primorsko|tsarevo|ahtopol|obzor|byala|sinemorets|kavarna|shabla|albena|kiten|lozenets|sveti vlas|black sea|seaside|coast)\b|варна|бургас|созопол|несебър|слънчев бряг|златни пясъци|балчик|поморие|приморско|царево|ахтопол|обзор|синеморец|каварна|шабла|албена|китен|черно море|морето/i;
 const RESORT_ALIASES = { aleko: 'vitosha', 'банско': 'bansko', 'боровец': 'borovets', 'пампорово': 'pamporovo', 'витоша': 'vitosha' };
 
 function findResort(place) {
@@ -83,8 +103,10 @@ function findResort(place) {
 async function geocode(place) {
   const q = String(place || '').trim();
   if (!q) throw new Error('No place given');
+  const pk = findPeak(q);
+  if (pk) return { name: pk.name, lat: pk.lat, lon: pk.lon, peak: pk, region: pk.region };
   const r = findResort(q);
-  if (r) return { name: r.name, lat: r.lat, lon: r.lon, resort: r };
+  if (r) return { name: r.name, lat: r.lat, lon: r.lon, resort: r, region: r.region };
   return cached(`geo:${q.toLowerCase()}`, 30 * 86400e3, async () => {
     const base = `https://geocoding-api.open-meteo.com/v1/search?count=1&language=en&format=json&name=${encodeURIComponent(q)}`;
     let j = await getJson(`${base}&countryCode=BG`, 'geocode');
@@ -142,25 +164,102 @@ function summarizeLocation(label, j) {
   return lines.join('\n');
 }
 
+// ---- official warnings: НИМХ through Meteoalarm (CAP alerts per NUTS3 region, Bulgarian + English), hosted by EUMETNET.
+const METEOALARM_URL = 'https://feeds.meteoalarm.org/api/v1/warnings/feeds-bulgaria';
+const NUTS3 = {
+  'Видин': 'BG311', 'Монтана': 'BG312', 'Враца': 'BG313', 'Плевен': 'BG314', 'Ловеч': 'BG315', 'Велико Търново': 'BG321',
+  'Габрово': 'BG322', 'Русе': 'BG323', 'Разград': 'BG324', 'Силистра': 'BG325', 'Варна': 'BG331', 'Добрич': 'BG332',
+  'Шумен': 'BG333', 'Търговище': 'BG334', 'Бургас': 'BG341', 'Сливен': 'BG342', 'Ямбол': 'BG343', 'Стара Загора': 'BG344',
+  'София (столица)': 'BG411', 'София': 'BG412', 'Благоевград': 'BG413', 'Перник': 'BG414', 'Кюстендил': 'BG415',
+  'Пловдив': 'BG421', 'Хасково': 'BG422', 'Пазарджик': 'BG423', 'Смолян': 'BG424', 'Кърджали': 'BG425',
+};
+const LEVEL_RANK = { yellow: 1, orange: 2, red: 3 };
+const asList = (x) => (Array.isArray(x) ? x : x ? [x] : []);
+
+// Warnings above green for one region that are still valid and start within `days` days. Returns [{level, type, onset, expires}].
+function warningsFor(feed, regionName, days = 3, now = Date.now()) {
+  const code = NUTS3[regionName];
+  const out = new Map();
+  for (const w of asList(feed && feed.warnings)) {
+    const infos = asList(w.alert && w.alert.info);
+    const info = infos.find((i) => /^en/i.test(i.language || '')) || infos[0];
+    if (!info) continue;
+    const param = (n) => String((asList(info.parameter).find((p) => p.valueName === n) || {}).value || '');
+    const level = (param('awareness_level').split(';')[1] || '').trim().toLowerCase();
+    if (!LEVEL_RANK[level]) continue;
+    const inArea = infos.some((i) => asList(i.area).some((a) =>
+      asList(a.geocode).some((g) => g.value === code) || String(a.areaDesc || '').trim() === regionName));
+    if (!code || !inArea) continue;
+    const onset = Date.parse(info.onset || info.effective); const expires = Date.parse(info.expires);
+    if (expires && expires < now) continue;
+    if (onset && onset > now + days * 86400e3) continue;
+    const type = (param('awareness_type').split(';')[1] || info.event || 'weather').trim().toLowerCase();
+    const k = `${type}|${info.onset}|${info.expires}`;
+    if (!out.has(k) || LEVEL_RANK[level] > LEVEL_RANK[out.get(k).level]) out.set(k, { level, type, onset, expires });
+  }
+  return [...out.values()].sort((a, b) => (a.onset || 0) - (b.onset || 0) || LEVEL_RANK[b.level] - LEVEL_RANK[a.level]);
+}
+const fmtWhen = (ms) => (ms ? new Date(ms).toLocaleString('en-GB', { timeZone: TZ, weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '?');
+async function warningsLine(regionName, days) {
+  if (!regionName || !NUTS3[regionName]) return null;
+  const feed = await memCached('meteoalarm', 15 * 60e3, () => getJson(METEOALARM_URL, 'meteoalarm', FEED_TIMEOUT_MS));
+  const ws = warningsFor(feed, regionName, days);
+  if (!ws.length) return `Official warnings (NIMH via Meteoalarm), ${regionName} region: none above green.`;
+  return `Official warnings (NIMH via Meteoalarm), ${regionName} region: ` +
+    ws.slice(0, 6).map((w) => `${w.level.toUpperCase()} for ${w.type} from ${fmtWhen(w.onset)} to ${fmtWhen(w.expires)}`).join('; ') + '. Mention these.';
+}
+
+// ---- air quality (Open-Meteo, CAMS European model: a city-scale estimate, not a street station)
+const AQI_BANDS = [[20, 'good'], [40, 'fair'], [60, 'moderate'], [80, 'poor'], [100, 'very poor'], [Infinity, 'extremely poor']];
+const aqiBand = (v) => AQI_BANDS.find(([max]) => v <= max)[1];
+async function airLine(loc) {
+  const j = await getJson(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${loc.lat}&longitude=${loc.lon}&current=european_aqi,pm10,pm2_5&timezone=${encodeURIComponent(TZ)}`, 'open-meteo-air');
+  const c = j.current || {};
+  if (c.european_aqi === null || c.european_aqi === undefined) return null;
+  return `Air quality now (model estimate): European index ${r0(c.european_aqi)} (${aqiBand(c.european_aqi)}), PM2.5 ${r0(c.pm2_5)}, PM10 ${r0(c.pm10)} µg/m³.`;
+}
+
+// ---- sea (Open-Meteo marine): water temperature and waves for the Black Sea coast
+async function seaLine(loc) {
+  const j = await getJson(`https://marine-api.open-meteo.com/v1/marine?latitude=${loc.lat}&longitude=${loc.lon}&current=wave_height,sea_surface_temperature&timezone=${encodeURIComponent(TZ)}`, 'open-meteo-marine');
+  const c = j.current || {};
+  const bits = [];
+  if (c.sea_surface_temperature !== null && c.sea_surface_temperature !== undefined) bits.push(`water ${r0(c.sea_surface_temperature)}°C`);
+  if (c.wave_height !== null && c.wave_height !== undefined) bits.push(`waves ${r1(c.wave_height)} m`);
+  return bits.length ? `Sea now: ${bits.join(', ')}.` : null;
+}
+
 async function getWeather({ place, days, elevation } = {}) {
   const n = Math.min(Math.max(parseInt(days, 10) || 3, 1), 7);
   const loc = await geocode(place || HOME_PLACE);
+  const mountain = !!(loc.resort || loc.peak);
   const points = loc.resort
     ? [{ lat: loc.lat, lon: loc.lon, elevation: loc.resort.base, label: `${loc.name} base` },
        { lat: loc.lat, lon: loc.lon, elevation: loc.resort.top, label: `${loc.name} top` }]
-    : [{ lat: loc.lat, lon: loc.lon, elevation: elevation ? Number(elevation) : undefined, label: loc.name }];
-  const key = `wx:${points.map((p) => `${p.lat},${p.lon},${p.elevation ?? ''}`).join('|')}:${n}`;
+    : loc.peak
+      ? [{ lat: loc.lat, lon: loc.lon, elevation: loc.peak.top, label: loc.name }]
+      : [{ lat: loc.lat, lon: loc.lon, elevation: elevation ? Number(elevation) : undefined, label: loc.name }];
+  const region = loc.region || regionBg(loc.admin1);
+  const coastal = !mountain && COAST_RE.test(`${place || ''} ${loc.name}`);
+  const key = `wx2:${points.map((p) => `${p.lat},${p.lon},${p.elevation ?? ''}`).join('|')}:${n}`;
   return cached(key, 30 * 60e3, async () => {
     let j;
     try {
-      j = await getJson(forecastUrl(points, n, !!loc.resort), 'open-meteo');
+      j = await getJson(forecastUrl(points, n, mountain), 'open-meteo');
     } catch (e) {
-      if (!loc.resort) throw e;
+      if (!mountain) throw e;
       j = await getJson(forecastUrl(points, n, false), 'open-meteo');   // mountain extras unavailable: plain forecast
     }
     const arr = Array.isArray(j) ? j : [j];
     const text = arr.map((x, i) => summarizeLocation(points[i].label, x)).join('\n');
-    return `Forecast (Open-Meteo, °C, km/h, local time ${TZ}):\n${text}`;
+    // Extras are best effort: a failed one is left out (and logged by getText), the forecast still answers.
+    const extras = await Promise.allSettled([
+      warningsLine(region, n),
+      mountain ? null : airLine(loc),
+      coastal ? seaLine(loc) : null,
+    ]);
+    const extraLines = extras.map((x) => (x.status === 'fulfilled' ? x.value : null)).filter(Boolean);
+    return [`Forecast (Open-Meteo, °C, km/h, local time ${TZ}):\n${text}`, ...extraLines].join('\n');
   });
 }
 
@@ -407,6 +506,8 @@ async function getSkiReport({ resort } = {}) {
       if (b.news) lines.push(`- resort notice: ${b.news.slice(0, 300)}`);
     } else if (pages.official) lines.push(`- official ${site} status unavailable right now`);
     if (sr.status !== 'fulfilled' && !(off.status === 'fulfilled' && off.value)) throw new Error('all ski sources failed');
+    const warn = await warningsLine(r.region, 2).catch(() => null);   // wind warnings are what close the upper lifts
+    if (warn && !/none above green/.test(warn)) lines.push(`- ${warn}`);
     return lines.join('\n');
   }).catch((e) => {
     console.warn(`[ski] ${e.message}`);
@@ -415,6 +516,6 @@ async function getSkiReport({ resort } = {}) {
 }
 
 module.exports = {
-  getWeather, getRoadInfo, getSkiReport, geocode, findResort, cached, RESORTS,
-  _internal: { summarizeLocation, forecastUrl, km, kmToSegment, nearPath, parseBgDate, apiRelevant, formatApi, bgtollRelevant, formatBgtoll, parseSkiresort, parseBanskoski, parseBorovets, parsePamporovo, regionBg, CORRIDORS },
+  getWeather, getRoadInfo, getSkiReport, geocode, findResort, cached, RESORTS, PEAKS, warningsLine,
+  _internal: { warningsFor, aqiBand, findPeak, NUTS3, summarizeLocation, forecastUrl, km, kmToSegment, nearPath, parseBgDate, apiRelevant, formatApi, bgtollRelevant, formatBgtoll, parseSkiresort, parseBanskoski, parseBorovets, parsePamporovo, regionBg, CORRIDORS },
 };

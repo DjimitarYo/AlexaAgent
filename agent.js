@@ -4,6 +4,7 @@ const path = require('path');
 const Anthropic = require('@anthropic-ai/sdk');
 const { data } = require('./data');
 const { getWeather, getRoadInfo, getSkiReport } = require('./enrich');
+const { getBgCalendar } = require('./bgcal');
 const { callCost, spentToday, addSpend, DAILY_BUDGET_USD } = require('./cost');
 const spotify = require('./spotify');
 
@@ -60,13 +61,25 @@ const tools = [
   },
   {
     name: 'get_weather',
-    description: 'Weather now and daily forecast from Open-Meteo (structured model data, fast and free). Use it for ALL weather questions instead of web_search. For ski resorts (Bansko, Borovets, Pamporovo, Vitosha, Dobrinishte) it returns base and top-of-mountain conditions, freezing level and new snow.',
+    description: 'Weather now and daily forecast from Open-Meteo (structured model data, fast and free). Use it for ALL weather questions instead of web_search. For Bulgarian places it adds the official NIMH warnings for the region (yellow, orange, red), air quality for towns, and sea temperature and waves on the Black Sea coast. For ski resorts (Bansko, Borovets, Pamporovo, Vitosha, Dobrinishte) and peaks (Musala, Vihren, Cherni Vrah, Botev, Malyovitsa, Seven Rila Lakes) it returns mountain-height conditions, freezing level and new snow.',
     input_schema: {
       type: 'object',
       properties: {
-        place: { type: 'string', description: 'Town, resort or region, e.g. "Sofia", "Bansko", "Plovdiv". Default: home (Sofia).' },
+        place: { type: 'string', description: 'Town, resort, peak or seaside place, e.g. "Sofia", "Bansko", "Musala", "Sozopol". Default: home (Sofia).' },
         days: { type: 'integer', description: 'Forecast days, 1-7. Default 3.' },
         elevation: { type: 'number', description: 'Optional height in metres for a mountain point (not needed for the listed resorts).' },
+      },
+    },
+  },
+  {
+    name: 'get_bg_calendar',
+    description: 'Bulgarian calendar, computed locally: whether a date is a public holiday or day off (including days moved to Monday), upcoming days off, Orthodox Easter dates, and name days (imen den) for a date or for a first name. Use it for "is Monday a day off", "when is Easter", "who has a name day today", "when is Georgi\'s name day".',
+    input_schema: {
+      type: 'object',
+      properties: {
+        date: { type: 'string', description: 'YYYY-MM-DD. Default: today.' },
+        name: { type: 'string', description: 'A first name to find the name day for, e.g. "Dimitar".' },
+        days: { type: 'integer', description: 'How many days ahead to list days off. Default 60.' },
       },
     },
   },
@@ -166,6 +179,9 @@ async function runTool(userId, name, input) {
     case 'get_road_info':
       return getRoadInfo(input);
 
+    case 'get_bg_calendar':
+      return getBgCalendar(input);
+
     case 'get_ski_report':
       return getSkiReport(input);
 
@@ -253,7 +269,8 @@ HOW TO TALK
 - If the user says goodbye or is clearly done, say a short goodbye and add <end/>.
 
 WHAT YOU CAN DO (and ONLY this)
-- get_weather for any weather or forecast question (never web_search for weather).
+- get_weather for any weather, forecast, air quality or sea temperature question (never web_search for weather). When it lists an official warning above green, say it in one short clause (for example "there's a yellow warning for wind"). Mention air quality only when asked or when it is poor or worse.
+- get_bg_calendar for Bulgarian public holidays, days off, Easter and name days. Say names in their English form.
 - get_road_info for traffic and road conditions in Bulgaria. Its official notices are in Bulgarian: translate and summarize them in English, keep only what matters for the drive (closures, reversible lanes, fog, ice, accidents, slow stretches) and skip far-off side roads. It has no drive times: never quote a drive time with traffic; if asked how long, give a rough normal drive time and say traffic can add to it.
 - get_ski_report for ski conditions (open lifts and runs, snow depth); say how recent the report is. Add get_weather for the mountain forecast when useful. For other resorts use web_search.
 - web_search for anything else current or factual you are not sure about (news, prices, opening hours, road closures and passes, sports, recipes). Use as few searches as you need; one good search is usually enough.
@@ -295,7 +312,7 @@ TODAY'S SPENDING LIMIT IS REACHED: web search is off until tomorrow. Weather, ro
 // GUESS: keyword rules tuned for how I expect the skill to be used. No extra model call (that would cost latency).
 // Order matters: anything that smells like search/reasoning goes to the smart model, even if it also
 // mentions the list or the time ("what time does Lidl close" -> smart). Unknown -> smart (safe default).
-const SMART_RE = /\b(weather|forecast|rain|snow|ski|lifts?|traffic|road|roads|drive|driving|news|price|prices|cost|costs|cheap|open|opens|close|closes|closing|hours|recipe|recipes|cook|bake|ingredients? for|how (do|does|to|long|much|many|can|should)|why|explain|compare|difference|best|recommend|suggest|plan|idea|ideas|step by step|walk me through|guide me|search|look up|find|latest|score|match|translate|who (is|was|won)|when (is|was|does)|where)\b/i;
+const SMART_RE = /\b(weather|forecast|warnings?|air quality|holidays?|day off|name ?days?|easter|rain|snow|ski|lifts?|traffic|road|roads|drive|driving|news|price|prices|cost|costs|cheap|open|opens|close|closes|closing|hours|recipe|recipes|cook|bake|ingredients? for|how (do|does|to|long|much|many|can|should)|why|explain|compare|difference|best|recommend|suggest|plan|idea|ideas|step by step|walk me through|guide me|search|look up|find|latest|score|match|translate|who (is|was|won)|when (is|was|does)|where)\b/i;
 const FAST_RE = /\b(playlists?|like this|save this song|pause|resume|unpause|skip|next song|next track|previous song|volume|louder|quieter|what('s| is) (playing|this song)|what song|stop the music|shopping|list|add|remove|delete|put|take off|remember|forget|what do you (know|remember)|what time is it|time is it|what('s| is) the (time|date)|today'?s date|what day|turn (on|off)|switch (on|off))\b/i;
 const FAST_MAX_WORDS = 14;
 
