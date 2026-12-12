@@ -113,6 +113,9 @@ Re-paste interaction-model.json in the Alexa console and click Build (new sample
   web search), then searches Spotify precisely and plays the top hit on the Echo as a Spotify Connect device.
 - music_control: pause, resume, next, previous, volume (set / up / down), queue a song, what's playing.
 - When music starts the skill says one short line and closes the session (no screen card, no reprompt over the music).
+- spotify_playlist: add the playing song (or a named one) to one of your playlists, create a playlist, play your own
+  playlist, list them, or save a song to Liked Songs. Names are matched loosely; a missing playlist is created only after
+  you agree. Needs the playlist scopes, so tokens from before this feature must be renewed (RUNBOOK §4d).
 - Needs Spotify Premium, a Spotify app (Development Mode) and a refresh token in SSM; the Lambda writes back rotated
   tokens. Parameters: SpotifyClientId (empty = off), SpotifyTokenParam, SpotifyDevice. Setup: RUNBOOK §4d.
 - One-time login helper: tools/spotify-spike.js in the project folder (outside this repo).

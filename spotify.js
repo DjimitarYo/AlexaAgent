@@ -83,7 +83,11 @@ async function api(method, path, body) {
   return { status: res.status, body: json };
 }
 
-const errText = (r) => (r.body && r.body.error && (r.body.error.message || r.body.error)) || `HTTP ${r.status}`;
+const errText = (r) => {
+  const m = (r.body && r.body.error && (r.body.error.message || r.body.error)) || `HTTP ${r.status}`;
+  // A token from before the playlist feature lacks the playlist scopes.
+  return /scope/i.test(String(m)) ? `${m}. The Spotify login is missing a permission: redo the login (RUNBOOK §4d).` : m;
+};
 
 async function findDevice() {
   const r = await api('GET', '/me/player/devices');
@@ -167,6 +171,98 @@ async function musicControl({ action, value, query } = {}) {
   return `Spotify error: ${errText(r)}`;
 }
 
+// ---------- playlists and Liked Songs ----------
+// Needs scopes playlist-read-private playlist-modify-private playlist-modify-public user-library-modify (new login).
+const normName = (t) => String(t || '').toLowerCase().normalize('NFKD').replace(/[̀-ͯ]/g, '')
+  .replace(/\b(my|the|playlist|list)\b/g, ' ').replace(/[^a-z0-9Ѐ-ӿ]+/g, ' ').trim();
+
+async function myPlaylists() {
+  const out = [];
+  for (let offset = 0; offset < 200; offset += 50) {
+    const r = await api('GET', `/me/playlists?limit=50&offset=${offset}`);
+    if (r.status !== 200) throw new Error(`could not list playlists: ${errText(r)}`);
+    out.push(...(r.body.items || []).filter(Boolean));
+    if (!r.body.next) break;
+  }
+  return { list: out };
+}
+
+// Exact name, then contains, then all words present. Only playlists the user owns can be changed.
+function matchPlaylist(list, name) {
+  const want = normName(name);
+  if (!want) return { hit: null, close: [] };
+  const n = (p) => normName(p.name);
+  const exact = list.filter((p) => n(p) === want);
+  if (exact.length) return { hit: exact[0], close: exact.slice(1) };
+  const contains = list.filter((p) => n(p).includes(want) || (n(p) && want.includes(n(p))));
+  if (contains.length === 1) return { hit: contains[0], close: [] };
+  const words = want.split(' ');
+  const allWords = list.filter((p) => words.every((w) => n(p).includes(w)));
+  if (allWords.length === 1) return { hit: allWords[0], close: [] };
+  return { hit: null, close: (contains.length ? contains : allWords).slice(0, 5) };
+}
+
+async function currentTrack() {
+  const r = await api('GET', '/me/player');
+  return r.status === 200 && r.body && r.body.item && r.body.item.uri ? r.body.item : null;
+}
+
+async function trackFor(query) {
+  if (!query) return currentTrack();
+  const s = await api('GET', `/search?${new URLSearchParams({ q: query, type: 'track', limit: '3' })}`);
+  return s.status === 200 ? ((s.body.tracks || {}).items || []).filter(Boolean)[0] || null : null;
+}
+
+async function createPlaylist(name, isPublic) {
+  const r = await api('POST', '/me/playlists', { name, public: !!isPublic, description: 'Made by voice with Home Agent' });
+  if (r.status !== 201 && r.status !== 200) throw new Error(`could not create playlist: ${errText(r)}`);
+  return r.body;
+}
+
+async function playlistTool({ action, playlist, query, create_if_missing: createIfMissing, public: isPublic } = {}) {
+  if (action === 'list') {
+    const { list } = await myPlaylists();
+    return list.length ? `Your playlists (${list.length}): ${list.map((p) => p.name).join('; ')}` : 'You have no playlists yet.';
+  }
+  if (action === 'like') {
+    const t = await trackFor(query);
+    if (!t) return query ? `No track found for "${query}".` : 'Nothing is playing, so there is no song to like.';
+    const r = await api('PUT', `/me/library?uris=${encodeURIComponent(t.uri)}`);
+    return r.status < 300 ? `Saved ${describe(t)} to Liked Songs.` : `Could not save to Liked Songs: ${errText(r)}`;
+  }
+  if (!playlist) return 'Which playlist? Give its name.';
+  if (action === 'create') {
+    const p = await createPlaylist(playlist, isPublic);
+    return `Created ${isPublic ? 'public' : 'private'} playlist "${p.name}".`;
+  }
+  const { list } = await myPlaylists();
+  let { hit, close } = matchPlaylist(list, playlist);
+  if (action === 'play') {
+    if (!hit) return close.length ? `Several playlists match "${playlist}": ${close.map((p) => p.name).join('; ')}. Ask which one.`
+      : `No playlist of yours is called "${playlist}". (For public playlists use play_music with type playlist.)`;
+    const { dev } = await findDevice();
+    if (!dev) return `The Echo ("${DEVICE_NAME}") is not visible to Spotify right now.`;
+    const r = await api('PUT', `/me/player/play?device_id=${encodeURIComponent(dev.id)}`, { context_uri: hit.uri });
+    return r.status < 300 ? `PLAYING playlist: ${hit.name} on ${dev.name}.` : `Spotify could not start playback: ${errText(r)}`;
+  }
+  if (action === 'add') {
+    const t = await trackFor(query);
+    if (!t) return query ? `No track found for "${query}".` : 'Nothing is playing, so there is no song to add. Ask which song.';
+    let created = false;
+    if (!hit) {
+      if (close.length) return `Several playlists match "${playlist}": ${close.map((p) => p.name).join('; ')}. Ask which one.`;
+      if (!createIfMissing) return `No playlist called "${playlist}". Ask the user whether to create it (then call again with create_if_missing true).`;
+      hit = await createPlaylist(playlist, isPublic);
+      created = true;
+    }
+    const r = await api('POST', `/playlists/${encodeURIComponent(hit.id)}/items`, { uris: [t.uri] });
+    if (r.status === 403 && !/scope/i.test(errText(r))) return `Spotify refused: "${hit.name}" is probably not your own playlist, so it can't be changed.`;
+    if (r.status >= 300) return `Could not add to "${hit.name}": ${errText(r)}`;
+    return `${created ? `Created playlist "${hit.name}" and added` : 'Added'} ${describe(t)} to "${hit.name}".`;
+  }
+  return `Unknown action: ${action}`;
+}
+
 const tools = [
   {
     name: 'play_music',
@@ -197,6 +293,25 @@ const tools = [
       required: ['action'],
     },
   },
+  {
+    name: 'spotify_playlist',
+    description: 'The user\'s own Spotify playlists and Liked Songs. add: add a song to a playlist (no query = the song playing now; ' +
+      'query = a precise search like "track:Molitva artist:Marija Serifovic"). create: new playlist (private unless public is true). ' +
+      'play: play one of the user\'s own playlists on the Echo. list: their playlist names. like: save a song (default: the one playing) to Liked Songs. ' +
+      'Playlist names are matched loosely ("gym" finds "Gym 2026"); if several match or none exists, the result says so: ask the user, and only ' +
+      'create a missing playlist after they agree (create_if_missing true).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['add', 'create', 'play', 'list', 'like'] },
+        playlist: { type: 'string', description: 'Playlist name as the user said it.' },
+        query: { type: 'string', description: 'Song to add or like; omit for the song playing now.' },
+        create_if_missing: { type: 'boolean', description: 'For add: create the playlist if none matches (only after the user agreed).' },
+        public: { type: 'boolean', description: 'For create: make it public. Default private.' },
+      },
+      required: ['action'],
+    },
+  },
 ];
 
-module.exports = { enabled, tools, playMusic, musicControl, DEVICE_NAME };
+module.exports = { enabled, tools, playMusic, musicControl, playlistTool, matchPlaylist, DEVICE_NAME };

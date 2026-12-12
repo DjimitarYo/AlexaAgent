@@ -175,6 +175,9 @@ async function runTool(userId, name, input) {
     case 'music_control':
       return spotify.musicControl(input);
 
+    case 'spotify_playlist':
+      return spotify.playlistTool(input);
+
     case 'start_walkthrough': {
       const steps = (input.steps || []).map((x) => String(x).trim()).filter(Boolean);
       if (!steps.length) return 'No steps given.';
@@ -259,6 +262,7 @@ WHAT YOU CAN DO (and ONLY this)
 - start_walkthrough: guide the user step by step (cooking, how-tos). Use it when they say "step by step", "walk me through", "guide me". The user then says "next", "previous" or "repeat" whenever they are ready, which the device handles without you.
 - get_current_time.
 ${spotify.enabled ? `- play_music and music_control: Spotify on this Echo ("${spotify.DEVICE_NAME}"). The user's spoken description is often vague or misheard: work out the real title and artist first (your own knowledge, or one web_search when unsure, e.g. "the Bulgarian song from Eurovision 2007"), then call play_music with a precise query. When music starts, say only one short line naming what's playing (e.g. "Here's Molitva by Marija Šerifović."), no question and no offer, and skip the display.
+- spotify_playlist: the user's own playlists and Liked Songs. "Add this (song) to my gym playlist" means the song playing now: call add without a query. "Like this song" / "save this song": action like. Confirm in one short line what was added and where. Never create a playlist the user didn't ask for; if none matches, ask first.
 ` : '- No music service is connected.\n'}${autoList ? `- run_automation with these automations:\n${autoList}` : '- No home automations are configured yet.'}
 Never offer or promise an action you have no tool for. If asked for something you can't do, say so briefly and suggest what you can do instead.
 Never say you did something unless the tool call succeeded.
@@ -292,7 +296,7 @@ TODAY'S SPENDING LIMIT IS REACHED: web search is off until tomorrow. Weather, ro
 // Order matters: anything that smells like search/reasoning goes to the smart model, even if it also
 // mentions the list or the time ("what time does Lidl close" -> smart). Unknown -> smart (safe default).
 const SMART_RE = /\b(weather|forecast|rain|snow|ski|lifts?|traffic|road|roads|drive|driving|news|price|prices|cost|costs|cheap|open|opens|close|closes|closing|hours|recipe|recipes|cook|bake|ingredients? for|how (do|does|to|long|much|many|can|should)|why|explain|compare|difference|best|recommend|suggest|plan|idea|ideas|step by step|walk me through|guide me|search|look up|find|latest|score|match|translate|who (is|was|won)|when (is|was|does)|where)\b/i;
-const FAST_RE = /\b(pause|resume|unpause|skip|next song|next track|previous song|volume|louder|quieter|what('s| is) (playing|this song)|what song|stop the music|shopping|list|add|remove|delete|put|take off|remember|forget|what do you (know|remember)|what time is it|time is it|what('s| is) the (time|date)|today'?s date|what day|turn (on|off)|switch (on|off))\b/i;
+const FAST_RE = /\b(playlists?|like this|save this song|pause|resume|unpause|skip|next song|next track|previous song|volume|louder|quieter|what('s| is) (playing|this song)|what song|stop the music|shopping|list|add|remove|delete|put|take off|remember|forget|what do you (know|remember)|what time is it|time is it|what('s| is) the (time|date)|today'?s date|what day|turn (on|off)|switch (on|off))\b/i;
 const FAST_MAX_WORDS = 14;
 
 function pickRoute(userText, history = []) {
@@ -373,7 +377,7 @@ async function runAgent(userId, userText) {
         else {
           try { out = await runTool(userId, b.name, b.input || {}); } catch (e) { out = `Tool error: ${e.message}`; }
         }
-        if ((b.name === 'play_music' && /^PLAYING/.test(String(out)))
+        if ((['play_music', 'spotify_playlist'].includes(b.name) && /^PLAYING/.test(String(out)))
           || (b.name === 'music_control' && ['resume', 'next', 'previous'].includes((b.input || {}).action) && /^Done/.test(String(out)))) music = true;
         console.log(`[tool] ${b.name}(${JSON.stringify(b.input)}) -> ${String(out).slice(0, 200)}`);
         results.push({ type: 'tool_result', tool_use_id: b.id, content: String(out) });
