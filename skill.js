@@ -218,9 +218,10 @@ const ChatHandler = {
     const uid = userIdOf(h);
     const job = await pendingJob(uid);
     if (job && (q.trim().split(/\s+/).length <= 4 || RESULT_RE.test(q))) return deliverPending(h, uid, job);
-    await progressive(h, 'Let me check.');
-
+    // Start the agent first; the "Let me check" filler goes out alongside instead of delaying the start.
+    const filler = progressive(h, 'Let me check.');
     const jobId = await store.start(uid, q);
+    await filler;
     const answer = await store.wait(uid, jobId, ANSWER_BUDGET_MS);
 
     if (answer === null) {

@@ -331,7 +331,9 @@ function parseAnswer(raw) {
 }
 
 // ---------------- main ----------------
-async function runAgent(userId, userText) {
+// onSpeech (optional): called once with { speech, music? } as soon as the spoken part of the final answer is
+// written, while the screen text is still being generated. The skill falls back to it when time runs out.
+async function runAgent(userId, userText, { onSpeech } = {}) {
   const [hist, facts, shopping, spent] = await Promise.all([
     data.get(userId, 'history'), data.get(userId, 'memory'), data.get(userId, 'shopping'), spentToday(),
   ]);
@@ -360,11 +362,26 @@ async function runAgent(userId, userText) {
   let toolCalls = 0;
   const turnCost = { usd: 0, searches: 0, fetches: 0 };
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    const resp = await client.messages.create({
+    const params = {
       model, max_tokens: 2000, system, tools: turnTools, messages,
       cache_control: { type: 'ephemeral' },
       ...(effort ? { output_config: { effort } } : {}),
-    });
+    };
+    let resp;
+    if (onSpeech && !walkthrough && typeof client.messages.stream === 'function') {
+      let sent = false;
+      const stream = client.messages.stream(params);
+      stream.on('text', (_delta, snapshot) => {
+        if (sent || !/<\/speech>/i.test(snapshot)) return;
+        sent = true;
+        console.log(`[llm] speech_ready round=${round} ms=${Date.now() - t0}`);
+        Promise.resolve().then(() => onSpeech({ speech: parseAnswer(snapshot).speech, ...(music ? { music: true } : {}) }))
+          .catch((e) => console.warn(`[speech] ${e.message}`));
+      });
+      resp = await stream.finalMessage();
+    } else {
+      resp = await client.messages.create(params);
+    }
     const u = resp.usage || {};
     console.log(`[llm] route=${route} model=${model} round=${round} stop=${resp.stop_reason} ms=${Date.now() - t0} ` +
       `in=${u.input_tokens} cache_read=${u.cache_read_input_tokens} cache_write=${u.cache_creation_input_tokens} out=${u.output_tokens}`);
