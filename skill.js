@@ -20,7 +20,16 @@ const esc = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replac
 // live traffic) like the verb ("liv"), so force "laɪv" when a typical noun follows.
 const LIVE_ADJ = /\blive(?=\s+(?:web\s?cams?|cams?|cameras?|reports?|traffic|updates?|streams?|feeds?|scores?|coverage|data|maps?|music|shows?|broadcasts?|results?|views?|pictures?|status|conditions|tracking|info|information|news|sports?|games?|matches|events?|concerts?|chat)\b)/gi;
 const toSsml = (t) => esc(t).replace(LIVE_ADJ, (w) => `<phoneme alphabet="ipa" ph="laɪv">${w}</phoneme>`);
-const LAUNCH_RE = /^(open|start|launch|ask)\s+(the\s+)?home agent$/i;
+// Keep in sync with invocationName in interaction-model.json (fallback if the console rejects it: "my agent").
+const INVOCATION = process.env.INVOCATION_NAME || 'agent';
+// "open agent", "continue with the agent", "back to my agent", or just "agent", said inside an open session.
+const LAUNCH_RE = /^(?:(?:open|start|launch|ask|resume|run|use|talk to|continue with|go back to|back to)\s+)?(?:(?:the|my)\s+)?(?:home\s+)?agent$/i;
+// Stay-in-agent mode: after an answer the mic listens ~8 s, then the reprompt plays and the mic listens ~8 s
+// more. Optional silence at the start of the reprompt stretches that window; during it "Alexa, ..." still reaches the
+// agent without the invocation name. Off (0) until tried on a device. SSML allows at most 10 s per break.
+const LINGER_S = Math.max(0, Math.min(60, Number(process.env.SESSION_LINGER_S ?? 0) || 0));
+const lingerReprompt = (text) => '<break time="10s"/>'.repeat(Math.floor(LINGER_S / 10))
+  + (LINGER_S % 10 ? `<break time="${LINGER_S % 10}s"/>` : '') + text;
 
 function aplSupported(h) {
   const ifs = Alexa.getSupportedInterfaces(h.requestEnvelope);
@@ -73,7 +82,7 @@ function withScreen(h, builder, question, answer) {
 }
 
 const WALK_FRESH_MS = 12 * 3600e3;
-const NEXT_HINT = 'Say “Alexa, next” · “Alexa, repeat” · “Alexa, previous”. Later: “Alexa, ask home agent for the next step”.';
+const NEXT_HINT = `Say “Alexa, next” · “Alexa, repeat” · “Alexa, previous”. Later: “Alexa, ask ${INVOCATION} for the next step”.`;
 
 function stepScreen(h, builder, w) {
   if (!aplSupported(h)) return builder;
@@ -124,7 +133,7 @@ async function respond(h, question, answer) {
   if (answer.music) return h.responseBuilder.speak(toSsml(answer.speech)).withShouldEndSession(true).getResponse();
   const rb = withScreen(h, h.responseBuilder, question, answer).speak(toSsml(answer.speech));
   if (answer.end) return rb.withShouldEndSession(true).getResponse();
-  return rb.reprompt('Anything else?').getResponse();
+  return rb.reprompt(lingerReprompt('Anything else?')).getResponse();
 }
 
 // The job started by the last question, if it is recent and nobody has collected the answer yet.
@@ -213,7 +222,7 @@ const ChatHandler = {
     const q = Alexa.getSlotValue(h.requestEnvelope, 'query');
     if (!q) return h.responseBuilder.speak('Sorry, I did not catch that.').reprompt('Say it again?').getResponse();
 
-    // "open home agent" said inside an open session arrives here; greet instead of a 5 s agent run
+    // "open agent" / "continue with the agent" said inside an open session arrives here; greet instead of a 5 s agent run
     if (LAUNCH_RE.test(q.trim())) return LaunchHandler.handle(h);
     const uid = userIdOf(h);
     const job = await pendingJob(uid);

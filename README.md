@@ -1,6 +1,6 @@
 # Alexa → Claude agent (self-hosted)
 
-"Alexa, ask home agent to turn off the living room lights"
+"Alexa, ask agent to turn off the living room lights"
 → Alexa transcribes the speech → your server → Claude decides → calls your webhook → speaks + shows the answer on the Echo Show.
 
 ## 1. Host the server
@@ -23,8 +23,8 @@ Check `https://alexa.yourdomain.com/health` returns `ok`.
 6. Copy the Skill ID into `.env` as `ALEXA_SKILL_ID`, then `docker compose up -d`.
 
 ## 3. Test
-- Console → Test tab → enable "Development" → type "open home agent".
-- On the Echo Show (same Amazon account): "Alexa, open home agent", then talk normally.
+- Console → Test tab → enable "Development" → type "open agent".
+- On the Echo Show (same Amazon account): "Alexa, open agent", then talk normally.
 - Optional lock-down: copy your `userId` from the logs into `ALLOWED_USER_IDS`.
 
 You never need to publish the skill. Development mode works on every device on your account.
@@ -74,7 +74,7 @@ Prereqs: AWS account, AWS CLI (`aws configure`), SAM CLI, Node 22.
    ```
    Answer the prompts: stack name `home-agent`, AlexaSkillId, keep the default AnthropicApiKeyParam, leave AllowedUserIds empty for now.
 3. Copy the `FunctionArn` output. In the Alexa console go to Endpoint, choose AWS Lambda ARN, paste it as Default Region, then Save.
-4. Test ("open home agent"). Find your userId in CloudWatch Logs (`sam logs -n AgentFunction --tail`),
+4. Test ("open agent"). Find your userId in CloudWatch Logs (`sam logs -n AgentFunction --tail`),
    then set AllowedUserIds in samconfig.toml and run `sam build && sam deploy` (see the Workflow section below).
 Update later: edit code or automations.json, then `sam build && sam deploy`.
 
@@ -126,10 +126,25 @@ Re-paste interaction-model.json in the Alexa console and click Build (new sample
   tokens. Parameters: SpotifyClientId (empty = off), SpotifyTokenParam, SpotifyDevice. Setup: RUNBOOK §4d.
 - Login: `bash scripts/spotify-login.sh` in CloudShell (PKCE login, token goes straight into SSM, no copy/paste).
 
+## Calling the agent
+The invocation name is `agent` (interaction-model.json). Amazon's naming rules forbid one-word names for
+published skills; this skill is never published, so try it, and if the console Build rejects it or Alexa keeps
+mishearing it, use `my agent` and set the Lambda env `INVOCATION_NAME=my agent` (only used in the on-screen hint).
+- One-shot: "Alexa, ask agent ..." / "Alexa, tell agent to ..." / "Alexa, open agent".
+- Any phrase you like ("Alexa, continue with the agent", "Alexa, agent"): Alexa app → Routines → + → When: Voice
+  → your phrase → Action: Custom → type `open agent` → Save. "Continue" is not an Alexa launch word, so this
+  phrase only works through a routine.
+- Staying in the agent: after each answer the mic stays open ~8 s, then `SESSION_LINGER_S` seconds of silence
+  (default 0 = off, max 60; untested on a device, try 10), "Anything else?", and ~8 s more. During the silence and for ~20-30 s after the
+  last prompt on an Echo Show, "Alexa, <request>" still goes to the agent without the name. Alexa has no
+  permanent skill mode; the session always ends after a stretch of silence. Conversation history is kept across
+  sessions, so "Alexa, open agent" picks the thread back up.
+- After music starts the session closes on purpose, so Alexa does not talk over it.
+
 ## Step-by-step mode (recipes, how-tos)
 Ask "walk me through ... step by step". The steps are saved (12 h), and each step stays on screen with the mic closed.
 - Within ~30 s of a step: "Alexa, next" / "Alexa, repeat" / "Alexa, previous"
-- Any time later: "Alexa, ask home agent for the next step" (also "... repeat the step", "... previous step")
+- Any time later: "Alexa, ask agent for the next step" (also "... repeat the step", "... previous step")
 Next/previous/repeat are answered from the saved steps, without calling Claude, so they come back immediately.
 Re-paste interaction-model.json and Build: it adds AMAZON.NextIntent / PreviousIntent / RepeatIntent.
 

@@ -1,7 +1,7 @@
 {
   "interactionModel": {
     "languageModel": {
-      "invocationName": "home agent",
+      "invocationName": "agent",
       "intents": [
         {
           "name": "ChatIntent",
