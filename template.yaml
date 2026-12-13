@@ -111,6 +111,11 @@ Resources:
           Type: AlexaSkill
           Properties:
             SkillId: !Ref AlexaSkillId   # only this skill can invoke the function
+        Refresh:                         # keeps weather warnings and ski reports in the cache, so answers never wait for them
+          Type: Schedule
+          Properties:
+            Schedule: cron(0/30 4-20 * * ? *)   # every 30 min, 04:00-20:30 UTC (06:00-22:30 in Sofia in winter)
+            Input: '{"refresh":"feeds"}'
 
 Outputs:
   FunctionArn:

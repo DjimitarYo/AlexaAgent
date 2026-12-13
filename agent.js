@@ -167,6 +167,7 @@ const norm = (s) => s.trim().toLowerCase();
 const WEB_TOOLS = new Set(['web_search']);
 const budgetTools = tools.filter((t) => !WEB_TOOLS.has(t.name));
 const DATA_TOOLS = new Set(['get_weather', 'get_road_info', 'get_ski_report']);
+const READ_ONLY_TOOLS = new Set(['get_weather', 'get_road_info', 'get_ski_report', 'get_bg_calendar', 'get_current_time']);
 
 async function runTool(userId, name, input) {
   switch (name) {
@@ -384,20 +385,30 @@ async function runAgent(userId, userText) {
     }
     if (resp.stop_reason === 'tool_use') {
       messages.push({ role: 'assistant', content: resp.content });
-      const results = [];
-      for (const b of resp.content) {
-        if (b.type !== 'tool_use') continue;            // server tools (web_search) are already resolved
+      const calls = resp.content.filter((x) => x.type === 'tool_use');   // server tools (web_search) are already resolved
+      const runOne = async (b, n) => {
         if (b.name === 'start_walkthrough') walkthrough = true;
         if (DATA_TOOLS.has(b.name)) searched = true;      // live data counts like a search for the [searched] tag
         let out;
-        if (++toolCalls > MAX_TOOL_CALLS) out = 'Tool limit for this question reached. Answer now with what you have.';
+        if (n > MAX_TOOL_CALLS) out = 'Tool limit for this question reached. Answer now with what you have.';
         else {
           try { out = await runTool(userId, b.name, b.input || {}); } catch (e) { out = `Tool error: ${e.message}`; }
         }
         if ((['play_music', 'spotify_playlist'].includes(b.name) && /^PLAYING/.test(String(out)))
           || (b.name === 'music_control' && ['resume', 'next', 'previous'].includes((b.input || {}).action) && /^Done/.test(String(out)))) music = true;
         console.log(`[tool] ${b.name}(${JSON.stringify(b.input)}) -> ${String(out).slice(0, 200)}`);
-        results.push({ type: 'tool_result', tool_use_id: b.id, content: String(out) });
+        return { type: 'tool_result', tool_use_id: b.id, content: String(out) };
+      };
+      // Read-only lookups asked for in the same step run side by side (three resort reports: one wait, not three).
+      // Anything that changes state (lists, memory, music, automations) keeps the model's order.
+      const first = toolCalls + 1;
+      toolCalls += calls.length;
+      let results;
+      if (calls.length > 1 && calls.every((b) => READ_ONLY_TOOLS.has(b.name))) {
+        results = await Promise.all(calls.map((b, i) => runOne(b, first + i)));
+      } else {
+        results = [];
+        for (let i = 0; i < calls.length; i++) results.push(await runOne(calls[i], first + i));
       }
       messages.push({ role: 'user', content: results });
       continue;

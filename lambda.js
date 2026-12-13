@@ -9,5 +9,9 @@ exports.handler = async (event, context) => {
     await store.runWorker(event.agentJob);
     return { ok: true };
   }
+  if (event.refresh) {                  // scheduled run (template.yaml): refresh slow feeds into the cache
+    await require('./enrich').refreshFeeds();
+    return { ok: true };
+  }
   return skill.invoke(event, context);  // normal Alexa request
 };

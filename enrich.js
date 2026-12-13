@@ -13,14 +13,16 @@ const HTTP_TIMEOUT_MS = 5000;
 const mem = new Map();
 const CACHE_USER = '_cache';
 
-async function cached(key, ttlMs, fn) {
+async function cached(key, ttlMs, fn, { force = false } = {}) {   // force: skip the read, fetch and store (scheduled refresh)
   const now = Date.now();
   const m = mem.get(key);
-  if (m && now - m.at < ttlMs) return m.v;
-  try {
-    const d = await data.get(CACHE_USER, key);
-    if (d && now - d.at < ttlMs) { mem.set(key, d); return d.v; }
-  } catch (e) { console.warn(`[cache] read ${key}: ${e.message}`); }
+  if (!force && m && now - m.at < ttlMs) return m.v;
+  if (!force) {
+    try {
+      const d = await data.get(CACHE_USER, key);
+      if (d && now - d.at < ttlMs) { mem.set(key, d); return d.v; }
+    } catch (e) { console.warn(`[cache] read ${key}: ${e.message}`); }
+  }
   const v = await fn();
   const entry = { at: now, v };
   mem.set(key, entry);
@@ -31,7 +33,7 @@ async function cached(key, ttlMs, fn) {
 
 const UA = 'home-agent/1.0 (personal Alexa skill; low volume, cached)';
 
-async function getText(url, label, timeoutMs = HTTP_TIMEOUT_MS) {
+async function getText(url, label, timeoutMs = HTTP_TIMEOUT_MS, { anyStatus = false } = {}) {
   const t0 = Date.now();
   let res; let body;
   try {
@@ -44,7 +46,7 @@ async function getText(url, label, timeoutMs = HTTP_TIMEOUT_MS) {
     throw e;
   }
   console.log(`[api] ${label} HTTP ${res.status} bytes=${body.length} ms=${Date.now() - t0}`);
-  if (!res.ok) throw new Error(`${label} HTTP ${res.status}`);
+  if (!res.ok && !anyStatus) throw new Error(`${label} HTTP ${res.status}`);
   return body;
 }
 const getJson = async (url, label, timeoutMs) => JSON.parse(await getText(url, label, timeoutMs));
@@ -199,15 +201,33 @@ function warningsFor(feed, regionName, days = 3, now = Date.now()) {
   }
   return [...out.values()].sort((a, b) => (a.onset || 0) - (b.onset || 0) || LEVEL_RANK[b.level] - LEVEL_RANK[a.level]);
 }
+// The feed is ~300 KB, takes 2-4 s and sometimes answers HTTP 500, so it must not sit in the answer path.
+// A scheduled run (refreshFeeds, every 30 min) stores the extracted warnings of all regions (a few hundred bytes).
+// Answers read that copy, up to 9 h old (the schedule pauses overnight). Only when nothing is stored do they fetch, and then wait 2 s at most.
+const WARNINGS_KEEP_MS = 9 * 3600e3;
+// A failed download is remembered for 10 minutes, so an outage costs one wait, not one per question.
+const WARNINGS_DOWN_MS = 10 * 60e3;
+function loadWarnings({ force = false } = {}) {
+  return cached('meteoalarm.regions', WARNINGS_KEEP_MS, async () => {
+    if (!force) {
+      const down = mem.get('meteoalarm.down') || await data.get(CACHE_USER, 'meteoalarm.down').catch(() => null);
+      if (down && Date.now() - down.at < WARNINGS_DOWN_MS) { mem.set('meteoalarm.down', down); throw new Error('meteoalarm marked down'); }
+    }
+    try {
+      const feed = await getJson(METEOALARM_URL, 'meteoalarm', force ? FEED_TIMEOUT_MS : 2000);
+      return Object.fromEntries(Object.keys(NUTS3).map((r) => [r, warningsFor(feed, r, 16)]));
+    } catch (e) {
+      const down = { at: Date.now(), v: e.message };
+      mem.set('meteoalarm.down', down);
+      await data.put(CACHE_USER, 'meteoalarm.down', down).catch(() => {});
+      throw e;
+    }
+  }, { force });
+}
 const fmtWhen = (ms) => (ms ? new Date(ms).toLocaleString('en-GB', { timeZone: TZ, weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '?');
 async function warningsLine(regionName, days) {
   if (!regionName || !NUTS3[regionName]) return null;
-  // The feed is ~300 KB and takes 1.5-2 s, too big for a DynamoDB item and too slow for every cold container.
-  // So the extracted warnings of all regions (a few hundred bytes) go into the shared cache for 30 minutes.
-  const all = await cached('meteoalarm.regions', 30 * 60e3, async () => {
-    const feed = await getJson(METEOALARM_URL, 'meteoalarm', FEED_TIMEOUT_MS);
-    return Object.fromEntries(Object.keys(NUTS3).map((r) => [r, warningsFor(feed, r, 16)]));
-  });
+  const all = await loadWarnings();
   const now = Date.now();
   const ws = (all[regionName] || []).filter((w) => !(w.expires && w.expires < now) && !(w.onset && w.onset > now + (days || 3) * 86400e3));
   if (!ws.length) return `Official warnings (NIMH via Meteoalarm), ${regionName} region: none above green.`;
@@ -481,27 +501,34 @@ function parsePamporovo(html) {
 
 const OFFICIAL = { bansko: ['banskoski.com', parseBanskoski], borovets: ['borovets-bg.com', parseBorovets], pamporovo: ['pamporovo.me', parsePamporovo] };
 
-async function getSkiReport({ resort } = {}) {
+const SKI_KEEP_MS = 45 * 60e3;   // the scheduled refresh rewrites these every 30 min in season
+async function getSkiReport({ resort } = {}, { force = false } = {}) {
   const r = findResort(resort);
   const key = r && Object.keys(RESORTS).find((k) => RESORTS[k] === r);
   const pages = key && SKI_PAGES[key];
   if (!pages) return `No snow report source for "${resort}". Supported: Bansko, Borovets, Pamporovo, Dobrinishte. Vitosha has no live lift status online; use web_search for news about its lifts.`;
-  return cached(`ski:${key}`, 30 * 60e3, async () => {
+  return cached(`ski:${key}`, SKI_KEEP_MS, async () => {
+    // An answer waits 2.5 s at most for the resort's own page (pamporovo.me is 1.2 MB and slow); the refresh waits longer.
+    // anyStatus: pamporovo.me serves its full page with HTTP 404, so the parser decides whether the page is usable.
     const [off, sr] = await Promise.allSettled([
-      pages.official ? getText(pages.official, `ski-official-${key}`, FEED_TIMEOUT_MS) : Promise.resolve(null),
+      pages.official ? getText(pages.official, `ski-official-${key}`, force ? FEED_TIMEOUT_MS : 2500, { anyStatus: true }) : Promise.resolve(null),
       getText(pages.skiresort, `skiresort-${key}`),
     ]);
     const lines = [`${r.name} ski report:`];
     if (sr.status === 'fulfilled') {
       const s = parseSkiresort(sr.value);
-      lines.push(`- skiresort.com report dated ${s.updated || 'unknown'}: ${s.status || 'status unknown'}${s.note ? ` (${s.note})` : ''}`);
+      const empty = !s.updated && !s.status && !/\d/.test(`${s.snowTop}${s.snowBase}`);
+      if (empty) lines.push('- skiresort.com has no current report for this resort (no date, no snow depth), which usually means it has not opened for the season yet');
+      else lines.push(`- skiresort.com report dated ${s.updated || 'unknown'}: ${s.status || 'status unknown'}${s.note ? ` (${s.note})` : ''}`);
       if (s.lifts || s.slopes) lines.push(`- open: ${[s.lifts, s.slopes].filter(Boolean).join(', ')}`);
       if (s.snowTop || s.snowBase) lines.push(`- snow depth: ${s.snowTop || '?'} cm top, ${s.snowBase || '?'} cm base${s.quality && s.quality !== '-' ? `, ${s.quality.toLowerCase()}` : ''}${s.lastSnow && s.lastSnow !== '-' ? `, last snowfall ${s.lastSnow}` : ''}`);
       if (s.seasonStart) lines.push(`- season: ${s.seasonStart} to ${s.seasonEnd || '?'}`);
     } else lines.push('- skiresort.com report unavailable right now');
     const [site, parse] = OFFICIAL[key] || [];
-    if (off.status === 'fulfilled' && off.value && parse) {
-      const b = parse(off.value);
+    const b = off.status === 'fulfilled' && off.value && parse ? parse(off.value) : null;
+    const c0 = (b && b.counts) || {};
+    const usable = b && (b.lifts.length || b.slopes.length || b.snow.length || (c0.lifts && c0.lifts.open != null) || (c0.slopes && c0.slopes.open != null));
+    if (usable) {
       const open = (xs) => xs.filter((x) => x.open).map((x) => x.name + (x.partly ? ' (partly)' : ''));
       const c = b.counts || {};
       if (b.lifts.length) lines.push(`- official ${site} (live): lifts open ${open(b.lifts).length} of ${b.lifts.length}: ${open(b.lifts).join(', ') || 'none'}`);
@@ -511,17 +538,30 @@ async function getSkiReport({ resort } = {}) {
       if (b.snow.length) lines.push(`- official snow cover: ${b.snow.join(', ')}`);
       if (b.news) lines.push(`- resort notice: ${b.news.slice(0, 300)}`);
     } else if (pages.official) lines.push(`- official ${site} status unavailable right now`);
-    if (sr.status !== 'fulfilled' && !(off.status === 'fulfilled' && off.value)) throw new Error('all ski sources failed');
+    if (sr.status !== 'fulfilled' && !usable) throw new Error('all ski sources failed');
     const warn = await warningsLine(r.region, 2).catch(() => null);   // wind warnings are what close the upper lifts
     if (warn && !/none above green/.test(warn)) lines.push(`- ${warn}`);
     return lines.join('\n');
-  }).catch((e) => {
+  }, { force }).catch((e) => {
     console.warn(`[ski] ${e.message}`);
     return `The ${r.name} snow report sites did not answer. Use web_search for a recent report.`;
   });
 }
 
+// Run by the schedule in template.yaml (lambda.js, event.refresh). Fetches the slow sources with long timeouts and
+// stores the results, so answers only ever read the cache. Ski pages are skipped outside the season.
+async function refreshFeeds(now = new Date()) {
+  const t0 = Date.now();
+  const month = now.getUTCMonth() + 1;
+  const skiSeason = month >= 11 || month <= 4;
+  const w = await loadWarnings({ force: true }).then(() => 'ok', (e) => `failed (${e.message})`);
+  const ski = skiSeason
+    ? await Promise.all(Object.keys(SKI_PAGES).map((k) => getSkiReport({ resort: k }, { force: true }).then((t) => `${k}:${/did not answer/.test(t) ? 'failed' : 'ok'}`)))
+    : ['off-season'];
+  console.log(`[refresh] warnings=${w} ski=${ski.join(',')} ms=${Date.now() - t0}`);
+}
+
 module.exports = {
-  getWeather, getRoadInfo, getSkiReport, geocode, findResort, cached, RESORTS, PEAKS, warningsLine,
+  getWeather, getRoadInfo, getSkiReport, refreshFeeds, geocode, findResort, cached, RESORTS, PEAKS, warningsLine,
   _internal: { warningsFor, aqiBand, findPeak, NUTS3, summarizeLocation, forecastUrl, km, kmToSegment, nearPath, parseBgDate, apiRelevant, formatApi, bgtollRelevant, formatBgtoll, parseSkiresort, parseBanskoski, parseBorovets, parsePamporovo, regionBg, CORRIDORS },
 };
