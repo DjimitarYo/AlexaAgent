@@ -140,11 +140,6 @@ const tools = [
       required: ['title', 'steps'],
     },
   },
-  {
-    name: 'get_current_time',
-    description: 'Current date and time.',
-    input_schema: { type: 'object', properties: {} },
-  },
 ];
 if (spotify.enabled) tools.push(...spotify.tools);
 if (Object.keys(automations).length) {
@@ -167,13 +162,10 @@ const norm = (s) => s.trim().toLowerCase();
 const WEB_TOOLS = new Set(['web_search']);
 const budgetTools = tools.filter((t) => !WEB_TOOLS.has(t.name));
 const DATA_TOOLS = new Set(['get_weather', 'get_road_info', 'get_ski_report']);
-const READ_ONLY_TOOLS = new Set(['get_weather', 'get_road_info', 'get_ski_report', 'get_bg_calendar', 'get_current_time']);
+const READ_ONLY_TOOLS = new Set(['get_weather', 'get_road_info', 'get_ski_report', 'get_bg_calendar']);
 
 async function runTool(userId, name, input) {
   switch (name) {
-    case 'get_current_time':
-      return new Date().toLocaleString('en-GB', { timeZone: TZ, dateStyle: 'full', timeStyle: 'short' });
-
     case 'get_weather':
       return getWeather(input);
 
@@ -278,7 +270,7 @@ WHAT YOU CAN DO (and ONLY this)
 - shopping_list: your own shopping list for the user. Use it whenever they want to add, remove or hear items.
 - memory: remember durable facts and preferences the user tells you, and use them.
 - start_walkthrough: guide the user step by step (cooking, how-tos). Use it when they say "step by step", "walk me through", "guide me". The user then says "next", "previous" or "repeat" whenever they are ready, which the device handles without you.
-- get_current_time.
+- The current date and time are given below; use them directly.
 ${spotify.enabled ? `- play_music and music_control: Spotify on this Echo ("${spotify.DEVICE_NAME}"). The user's spoken description is often vague or misheard: work out the real title and artist first (your own knowledge, or one web_search when unsure, e.g. "the Bulgarian song from Eurovision 2007"), then call play_music with a precise query. When music starts, say only one short line naming what's playing (e.g. "Here's Molitva by Marija Šerifović."), no question and no offer, and skip the display.
 - spotify_playlist: the user's own playlists and Liked Songs. "Add this (song) to my gym playlist" means the song playing now: call add without a query. "Like this song" / "save this song": action like. Confirm in one short line what was added and where. Never create a playlist the user didn't ask for; if none matches, ask first.
 ` : '- No music service is connected.\n'}${autoList ? `- run_automation with these automations:\n${autoList}` : '- No home automations are configured yet.'}
@@ -292,6 +284,7 @@ OUTPUT FORMAT (always, every answer)
 Structured screen version: "- " bullets, "1. " numbered steps, "## " sub-headings, short lines.
 </display>
 The display is optional for trivial answers (e.g. "done"). For recipes, plans, lists, comparisons and search results ALWAYS include it: ingredients as bullets, steps numbered.
+For weather, road and ski answers keep the display to a title and at most six short lines: the user is waiting on a voice answer, and a long screen block makes it late.
 Recipes: say the name, cooking time and one tip out loud; full ingredients and steps go on the screen. Then offer to add ingredients to the shopping list.`;
 }
 const STABLE_SYSTEM = stableSystemPrompt(); // automations.json is read once at cold start
@@ -390,13 +383,14 @@ async function runAgent(userId, userText) {
         if (b.name === 'start_walkthrough') walkthrough = true;
         if (DATA_TOOLS.has(b.name)) searched = true;      // live data counts like a search for the [searched] tag
         let out;
+        const tTool = Date.now();
         if (n > MAX_TOOL_CALLS) out = 'Tool limit for this question reached. Answer now with what you have.';
         else {
           try { out = await runTool(userId, b.name, b.input || {}); } catch (e) { out = `Tool error: ${e.message}`; }
         }
         if ((['play_music', 'spotify_playlist'].includes(b.name) && /^PLAYING/.test(String(out)))
           || (b.name === 'music_control' && ['resume', 'next', 'previous'].includes((b.input || {}).action) && /^Done/.test(String(out)))) music = true;
-        console.log(`[tool] ${b.name}(${JSON.stringify(b.input)}) -> ${String(out).slice(0, 200)}`);
+        console.log(`[tool] ${b.name}(${JSON.stringify(b.input)}) ms=${Date.now() - tTool} -> ${String(out).slice(0, 200)}`);
         return { type: 'tool_result', tool_use_id: b.id, content: String(out) };
       };
       // Read-only lookups asked for in the same step run side by side (three resort reports: one wait, not three).

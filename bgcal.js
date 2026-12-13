@@ -132,10 +132,18 @@ function nameDaysOn(isoDate) {
   return out;
 }
 
+// Short forms people actually say, mapped to the name in the lists above. Only unambiguous ones.
+const SHORT_NAMES = Object.fromEntries(Object.entries({
+  Vicky: 'Виктория', Viki: 'Виктория', Vicki: 'Виктория', Mitko: 'Димитър', Gosho: 'Георги', Niki: 'Николай', Nicky: 'Николай',
+  Sasho: 'Александър', Alex: 'Александър', Pesho: 'Петър', Toni: 'Антон', Tony: 'Антон', Kati: 'Екатерина', Katya: 'Екатерина',
+  Eli: 'Елена', Mimi: 'Мария', Vanya: 'Иван', Vasko: 'Васил', Stefcho: 'Стефан',
+}).map(([short, full]) => [key(short), key(full)]));
+
 // Next name day for a given first name, on or after fromIso: {date, feast, bg, matched} or null.
 function nameDayFor(name, fromIso = todayIso()) {
-  const k = key(name);
-  if (!k) return null;
+  const k0 = key(name);
+  if (!k0) return null;
+  const k = SHORT_NAMES[k0] || k0;
   const y0 = Number(fromIso.slice(0, 4));
   const hits = [];
   for (const y of [y0, y0 + 1]) {
@@ -167,6 +175,7 @@ function getBgCalendar({ date, name, days } = {}) {
     lines.push(h
       ? `Name day for ${h.matched} (${name}): ${nice(new Date(`${h.date}T00:00:00Z`))}, ${h.feast} (${h.bg}).`
       : `"${name}" is not in the built-in list of major name days. Use web_search for "имен ден ${name}" if the user wants it.`);
+    if (!date && !days) return lines.join('\n');   // a plain "when is X's name day": the answer only, no holiday list
   }
   const y = d.getUTCFullYear();
   const hol = [...holidays(y), ...holidays(y + 1)];
