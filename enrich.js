@@ -202,8 +202,14 @@ function warningsFor(feed, regionName, days = 3, now = Date.now()) {
 const fmtWhen = (ms) => (ms ? new Date(ms).toLocaleString('en-GB', { timeZone: TZ, weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '?');
 async function warningsLine(regionName, days) {
   if (!regionName || !NUTS3[regionName]) return null;
-  const feed = await memCached('meteoalarm', 15 * 60e3, () => getJson(METEOALARM_URL, 'meteoalarm', FEED_TIMEOUT_MS));
-  const ws = warningsFor(feed, regionName, days);
+  // The feed is ~300 KB and takes 1.5-2 s, too big for a DynamoDB item and too slow for every cold container.
+  // So the extracted warnings of all regions (a few hundred bytes) go into the shared cache for 30 minutes.
+  const all = await cached('meteoalarm.regions', 30 * 60e3, async () => {
+    const feed = await getJson(METEOALARM_URL, 'meteoalarm', FEED_TIMEOUT_MS);
+    return Object.fromEntries(Object.keys(NUTS3).map((r) => [r, warningsFor(feed, r, 16)]));
+  });
+  const now = Date.now();
+  const ws = (all[regionName] || []).filter((w) => !(w.expires && w.expires < now) && !(w.onset && w.onset > now + (days || 3) * 86400e3));
   if (!ws.length) return `Official warnings (NIMH via Meteoalarm), ${regionName} region: none above green.`;
   return `Official warnings (NIMH via Meteoalarm), ${regionName} region: ` +
     ws.slice(0, 6).map((w) => `${w.level.toUpperCase()} for ${w.type} from ${fmtWhen(w.onset)} to ${fmtWhen(w.expires)}`).join('; ') + '. Mention these.';
